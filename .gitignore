@@ -1,14 +1,11 @@
 # Partition images and backups (phase 1) — never commit
 backup/
 
-# Raw recon output contains device identifiers (serial, IMEI-adjacent props,
-# logcat). Kept on disk only; recon/raw/*/MANIFEST.sha256 is what we track.
+# Raw recon output (device identifiers, installed-module list, logs) stays local.
+# Even file-name manifests are excluded: paths reveal the local root setup.
 recon/raw/*
 !recon/raw/.gitkeep
-!recon/raw/*/
-recon/raw/*/*
-!recon/raw/*/MANIFEST.sha256
 
-# Codex scratch
+# Codex task briefs / logs (local working files)
 .codex-out/
 *.tmp

@@ -13,6 +13,16 @@
 | 01:25 | `adb shell su -c id` | 确认 root | uid=0 context=u:r:ksu:s0；toybox 有 timeout/find/zcat/modinfo；/data/adb 下有 完整性伪装类组件、onyxcharge-state 等 |
 | 01:26 | `ksud -V`、`ksud --help` 及子命令 `--help` | 按「不要猜」规则确认只读子命令 | ksud 3.0.0 (uapi 6)；只读可用：module list、kpm num/list/version/info、feature list、boot-info *、debug version/info |
 
+## 2026-12-03 阶段 0 采集（用户要临时拔线，先由 Claude 自写只读脚本采集；Codex 的正式版脚本仍在编写）
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 01:30 | `git clone --depth 1 --filter=blob:none -b onyx-v-oss MiCode/Xiaomi_Kernel_OpenSource`（只读元数据） | 0.6 源码匹配 | 6.6.56 / android15-6.6-2024-11_r7；只有高通原版 qti_battery_charger.c，无小米充电代码。详见 `recon/source_check_0.6.md` |
+| 01:41 | `adb push tools/recon/phase0_quick.sh` + `adb shell su -c "sh /data/local/tmp/ouc/phase0_quick.sh"` | 0.1–0.4 全量只读采集 | 107 s，633 个文件，仅 `ksud boot-info current-kmi` rc=1；拉回 `recon/raw/20261203T094104Z/`（含 MANIFEST.sha256） |
+| 01:44 | `adb push tools/recon/phase0_supp.sh` + 同上运行 | 补采：充电栈模块 modinfo + sha256、模块符号表（无地址）、已装 onyxcharge 模块完整内容、xm_power/qcom-battery/smart_charge 节点 | 157 个文件，全部 rc=0；拉回 `recon/raw/supp_20261203T094432Z/` |
+
+关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
+
 ## 约定
 
 - 用户说明：shell 已常驻 root；不用无线调试，走 USB 线；无 USB-C 测试仪；需要插充电器的测试本阶段跳过。

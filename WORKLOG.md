@@ -30,6 +30,21 @@
 | 01:54 | 按 boot v4 头切出内核（kernel_size 37367408），grep 版本串 | 核对内核来源 | 镜像内 `6.6.142-4k-ge408f66d7356-dirty (root@kazewwk) #10 2026-11-29`，与 /proc/version 一致；无 `gd0881…` 串 |
 | 01:55 | GitHub API：commits/branches/compare；浅克隆 17.0 列 MCA 目录；下载 `17.0...power/onyx-13.1-oss` 补丁 | 核对源码 | e408f66d7356 = `power/onyx-13.1-oss` HEAD；17.0 分支含完整 MCA 源码（171 文件）；运行中的 mca 模块 scmversion = 17.0 的 d0881fd79058。详见 `recon/source_check_0.6.md` |
 
+
+## 2026-12-03 公开仓库、源码分析、报告定稿（手机已拔线，以下均为电脑端操作）
+
+时间带「≈」的为按文件/提交时间推算。
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| ≈02:00 | `gh auth login --web`（用户在浏览器里自己完成授权） | 建公开仓库 | 登录 kazewwk，凭据存系统钥匙串 |
+| 02:04 | `git filter-branch`（首次推送前，仅本地历史） | 隐私：原始数据清单与模块名不进公开历史 | 历史中设备序列号、邮箱、模块名、`MANIFEST.sha256` 均 0 命中 |
+| 02:06 | `gh repo create kazewwk/onyx-universal-charge --public` + `git push` | 用户要求项目直接开源 | 公开仓库，GPL-2.0-only |
+| ≈02:10 | 部分克隆 crDroid 树 `17.0` 并导出 `drivers/power/supply/mca/`（只在本地临时目录） | 读 MCA 源码，填 0.5 责任表 | 写成 `recon/mca_source_notes.md`（带文件:行号） |
+| 02:17 | Codex 交付报告草稿 `docs/00_recon_report.md`、`docs/00_charging_nodes.md` | 阶段 0 报告 | 294 条证据摘录 |
+| 02:18–02:30 | Claude 审核：294 条摘录逐字回查原文件；抽查 USB/电池读数、ICL 投票、I²C 芯片、内核配置；GitHub API `compare 17.0...power/onyx-13.1-oss` | 防止报告编造或读错 | 摘录 294/294 匹配，抽查数值全部正确；`ahead_by=3 behind_by=0`、合并基点 `d0881fd79058`。修正：死链改为本地路径说明、隐去模块分类计数与电池日期、补入内核/源码已核实结论与路线 A–E 初判、电流符号功率核算（估算） |
+| 02:22 | 编写 `tools/recon/phase0_supp3.sh`（只读）与 `tools/recon/dt_decode.pl` | 导出 MCA 设备树限值表；确认 onyxcharge 自定义接口是否存在 | 已自审（无写 sysfs/setprop/insmod 等），解码器已用合成数据自测；**待手机重连后运行** |
+
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 
 ## 约定

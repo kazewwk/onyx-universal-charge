@@ -1,0 +1,1063 @@
+From cc9a39a4abd36c0b14d11aa465d239d10383a829 Mon Sep 17 00:00:00 2001
+From: Onyx Power Project <kazewwk@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 05:44:04 -0800
+Subject: [PATCH 1/3] power: supply: onyx: expose a bounded user charge ceiling
+
+---
+ .../mca_smart_charge/inc/mca_smart_charge.h   |  5 +-
+ .../mca/mca_smart_charge/mca_smart_charge.c   | 97 ++++++++++++++-----
+ 2 files changed, 75 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/power/supply/mca/mca_smart_charge/inc/mca_smart_charge.h b/drivers/power/supply/mca/mca_smart_charge/inc/mca_smart_charge.h
+index e596f4232fb9b..d4ccf0ab8b91f 100644
+--- a/drivers/power/supply/mca/mca_smart_charge/inc/mca_smart_charge.h
++++ b/drivers/power/supply/mca/mca_smart_charge/inc/mca_smart_charge.h
+@@ -183,7 +183,9 @@ struct smart_charge_info {
+ 
+ 	int delta_fv;
+ 	int delta_ichg;
+-	int soc_limit;
++	int soc_limit; /* ceiling selected by the existing smart-charge policy */
++	int user_soc_limit; /* 0 lets the system policy decide */
++	int active_soc_limit; /* held ceiling for the fuel-gauge UI */
+ 	int online;
+ 	int cycle_count;
+ 	int cell_type;
+@@ -250,6 +252,7 @@ enum smartchg_attr_list {
+ 	MCA_PROP_SCENE,
+ 	MCA_PROP_BOARD_TEMP,
+ 	MCA_PROP_SMART_SIC_MODE,
++	MCA_PROP_USER_SOC_LIMIT,
+ };
+ 
+ enum smartchg_cell_type {
+diff --git a/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c b/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c
+index c484e4851fbcb..ef4e34ddd0ce7 100644
+--- a/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c
++++ b/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c
+@@ -60,6 +60,8 @@
+ 
+ #define SMART_CHG_SOCLMT_TRIG_DEFAULT 80
+ #define SMART_CHG_SOCLMT_CANCEL_DEFAULT 5
++#define SMART_CHG_USER_SOC_MIN 50
++#define SMART_CHG_USER_SOC_MAX 95
+ #define SMART_CHARGE_DELTA_FV_DEFAULT_VALUE 0
+ #define SMART_CHARGE_DELTA_ICHG_DEFAULT_VALUE 0
+ #define SMART_CHARGE_DTPT_DELTA_VALUE 15
+@@ -128,6 +130,8 @@ struct mca_sysfs_attr_info smartchg_sysfs_field_tbl[] = {
+ 			  board_temp),
+ 	mca_sysfs_attr_rw(smart_charge_sysfs, 0664, MCA_PROP_SMART_SIC_MODE,
+ 			  smart_sic_mode),
++	mca_sysfs_attr_rw(smart_charge_sysfs, 0644, MCA_PROP_USER_SOC_LIMIT,
++			  user_soc_limit),
+ };
+ 
+ #define SMARTCHG_SYSFS_ATTRS_SIZE ARRAY_SIZE(smartchg_sysfs_field_tbl)
+@@ -226,9 +230,7 @@ int mca_smartchg_get_limit_soc(void)
+ 		mca_log_err("info is null\n");
+ 		return 0;
+ 	}
+-	if (info->soc_limit_enable)
+-		return info->soc_limit;
+-	return 0;
++	return READ_ONCE(info->active_soc_limit);
+ }
+ EXPORT_SYMBOL(mca_smartchg_get_limit_soc);
+ 
+@@ -391,7 +393,7 @@ static void smart_charge_handle_sense_chg(struct smart_charge_info *info)
+ 
+ static void smart_charge_set_soc_limit(bool enable)
+ {
+-	static struct mca_smartchg_if_ops *if_ops;
++	struct mca_smartchg_if_ops *if_ops;
+ 
+ 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
+ 		if_ops = mca_smartchg_if_get_ops(i);
+@@ -401,30 +403,60 @@ static void smart_charge_set_soc_limit(bool enable)
+ 	}
+ }
+ 
++static ssize_t smart_charge_store_user_limit(struct smart_charge_info *info,
++					     const char *buf, size_t count)
++{
++	int val;
++
++	if (memchr(buf, '\0', count) || kstrtoint(buf, 10, &val) ||
++	    (val && (val < SMART_CHG_USER_SOC_MIN || val > SMART_CHG_USER_SOC_MAX)))
++		return -EINVAL;
++
++	WRITE_ONCE(info->user_soc_limit, val);
++	mod_delayed_work(system_wq, &info->smart_soc_limit_work, 0);
++	return count;
++}
++
++/* The user ceiling can tighten, but never relax, the system ceiling. */
++static int smart_charge_effective_limit(int system_limit, int user_limit)
++{
++	return min_not_zero(system_limit, user_limit);
++}
++
+ #define SMART_CHG_SOC_HYS 2
+ static void smart_charge_soc_limit_workfunc(struct work_struct *work)
+ {
+ 	struct smart_charge_info *info = container_of(
+ 		work, struct smart_charge_info, smart_soc_limit_work.work);
+-	int curr_soc = 0;
++	int system_limit = READ_ONCE(info->soc_limit);
++	int limit = smart_charge_effective_limit(system_limit,
++						 READ_ONCE(info->user_soc_limit));
++	int curr_soc;
+ 
+-	if (!info->online) {
++	if (!READ_ONCE(info->online)) {
+ 		mca_log_err("adapter is plugout, don't handle soc limit\n");
+ 		return;
+ 	}
+ 
+-	if (info->soc_limit) {
++	if (limit) {
++		/* An uninitialised gauge can report a fallback 15; keep the vote. */
++		if (strategy_class_fg_ops_is_init_ok() <= 0)
++			goto recheck;
+ 		curr_soc = strategy_class_fg_ops_get_soc();
++		if (curr_soc < 0 || curr_soc > 100)
++			goto recheck;
+ 		mca_log_info("curr_soc = %d, soc_limit_thre = %d\n", curr_soc,
+-			     info->soc_limit);
+-		if (curr_soc >= info->soc_limit) {
++			     limit);
++		if (curr_soc >= limit) {
+ 			if (info->soc_limit_enable == false) {
+ 				info->soc_limit_enable = true;
+ 				smart_charge_set_soc_limit(
+ 					info->soc_limit_enable);
+ 			}
+ 
+-			if (curr_soc >= info->soc_limit + SMART_CHG_SOC_HYS) {
++			/* OEM overshoot must use the OEM threshold. */
++			if (system_limit &&
++			    curr_soc >= system_limit + SMART_CHG_SOC_HYS) {
+ 				if (info->smart_chg_data
+ 					    .smart_chgcfg[SMART_CHG_ENDURANCE_PRO]
+ 					    .enable &&
+@@ -447,18 +479,20 @@ static void smart_charge_soc_limit_workfunc(struct work_struct *work)
+ 				}
+ 			}
+ 
+-		} else if (curr_soc <=
+-			   info->soc_limit - SMART_CHG_SOCLMT_CANCEL_DEFAULT) {
++		} else if (curr_soc <= limit - SMART_CHG_SOCLMT_CANCEL_DEFAULT) {
+ 			if (info->soc_limit_enable == true) {
+ 				info->soc_limit_enable = false;
+ 				smart_charge_set_soc_limit(
+ 					info->soc_limit_enable);
+ 			}
+ 		}
++		WRITE_ONCE(info->active_soc_limit, info->soc_limit_enable ? limit : 0);
++recheck:
+ 		schedule_delayed_work(&info->smart_soc_limit_work,
+ 				      msecs_to_jiffies(1000));
+ 	} else {
+ 		mca_log_info("disable soc limit\n");
++		WRITE_ONCE(info->active_soc_limit, 0);
+ 		info->soc_limit_enable = false;
+ 		smart_charge_set_soc_limit(info->soc_limit_enable);
+ 	}
+@@ -503,10 +537,8 @@ smartcharging_handle_algorithm_conflict(struct smart_charge_info *info)
+ 	} else {
+ 		soc_upper_thre = 0;
+ 	}
+-	info->soc_limit = soc_upper_thre;
+-	cancel_delayed_work_sync(&info->smart_soc_limit_work);
+-	schedule_delayed_work(&info->smart_soc_limit_work, 0);
+-	//smartcharging_handle_soc_limit_process(info, !!soc_upper_thre, info->soc_limit);
++	WRITE_ONCE(info->soc_limit, soc_upper_thre);
++	mod_delayed_work(system_wq, &info->smart_soc_limit_work, 0);
+ }
+ 
+ static void smartcharging_handle_wls_super(struct smart_charge_info *info)
+@@ -1071,7 +1103,7 @@ static int mca_smart_charge_process_event(int event, int value, void *data)
+ 		info->wls_online = 1;
+ 		fallthrough;
+ 	case MCA_EVENT_USB_CONNECT:
+-		info->online = 1;
++		WRITE_ONCE(info->online, 1);
+ 		strategy_class_fg_ops_get_rsoc(&info->plugin_rsoc);
+ 		smart_charge_plugin_or_plugout_reset(info);
+ 		cancel_delayed_work_sync(&info->smart_charge_work);
+@@ -1083,13 +1115,14 @@ static int mca_smart_charge_process_event(int event, int value, void *data)
+ 		info->wls_online = 0;
+ 		fallthrough;
+ 	case MCA_EVENT_USB_DISCONNECT:
+-		info->online = 0;
++		WRITE_ONCE(info->online, 0);
+ 		smart_charge_plugin_or_plugout_reset(info);
+ 		cancel_delayed_work_sync(&info->smart_charge_work);
+ 		cancel_delayed_work_sync(&info->smart_soc_limit_work);
+ 		//memset(&info->smart_chg_data, 0, sizeof(info->smart_chg_data));
+ 		memset(&info->smart_chg_control, 0,
+ 		       sizeof(info->smart_chg_control));
++		WRITE_ONCE(info->active_soc_limit, 0);
+ 		info->soc_limit_enable = false;
+ 		info->ignore_upload.AsUINT32 = 0;
+ 		smart_charge_set_soc_limit(info->soc_limit_enable);
+@@ -1229,6 +1262,8 @@ static ssize_t smart_charge_sysfs_show(struct device *dev,
+ 	}
+ 
+ 	switch (attr_info->sysfs_attr_name) {
++	case MCA_PROP_USER_SOC_LIMIT:
++		return sysfs_emit(buf, "%d\n", READ_ONCE(info->user_soc_limit));
+ 	case MCA_PROP_SMARTCHG:
+ 		val = get_smart_chg_message();
+ 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
+@@ -1300,6 +1335,9 @@ static ssize_t smart_charge_sysfs_store(struct device *dev,
+ 		return -1;
+ 	}
+ 
++	if (attr_info->sysfs_attr_name == MCA_PROP_USER_SOC_LIMIT)
++		return smart_charge_store_user_limit(info, buf, count);
++
+ 	if (kstrtoint(buf, 0, &val))
+ 		return -EINVAL;
+ 
+@@ -1772,13 +1810,17 @@ static int smart_charge_probe(struct platform_device *pdev)
+ 
+ 	info->dev = &pdev->dev;
+ 	platform_set_drvdata(pdev, info);
++	INIT_DELAYED_WORK(&info->smart_charge_work, smart_charge_workfunc);
++	INIT_DELAYED_WORK(&info->smart_sense_chg_work,
++			  smart_charge_sense_chg_workfunc);
++	INIT_DELAYED_WORK(&info->smart_soc_limit_work,
++			  smart_charge_soc_limit_workfunc);
+ 	global_smartchg_info = info;
+ 	ret = smart_charge_parse_dt(info);
+ 	if (ret) {
+ 		mca_log_err("parse dt failed\n");
+ 		return -1;
+ 	}
+-	smart_charge_sysfs_create_group(info->dev);
+ 	ret = smart_charge_init_voter(info);
+ 	if (ret) {
+ 		mca_log_err("init voter err\n");
+@@ -1796,12 +1838,6 @@ static int smart_charge_probe(struct platform_device *pdev)
+ 	mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
+ 					&info->thermal_nb);
+ 
+-	INIT_DELAYED_WORK(&info->smart_charge_work, smart_charge_workfunc);
+-	INIT_DELAYED_WORK(&info->smart_sense_chg_work,
+-			  smart_charge_sense_chg_workfunc);
+-	INIT_DELAYED_WORK(&info->smart_soc_limit_work,
+-			  smart_charge_soc_limit_workfunc);
+-
+ 	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+ 					   STRATEGY_STATUS_TYPE_ONLINE,
+ 					   &online);
+@@ -1839,11 +1875,12 @@ static int smart_charge_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	if (online || wireless_online) {
+-		info->online = 1;
++		WRITE_ONCE(info->online, 1);
+ 		schedule_delayed_work(&info->smart_charge_work, 0);
+ 	}
+ 
+ 	info->fake_scene = SMART_CHARGE_FAKE_SCENE_DEFAULT;
++	smart_charge_sysfs_create_group(info->dev);
+ 
+ 	mca_log_info("done\n");
+ 	return 0;
+@@ -1867,6 +1904,14 @@ static int smart_charge_remove(struct platform_device *pdev)
+ 	device_destroy(info->smart_charge_class, info->dev_num);
+ 	class_destroy(info->smart_charge_class);
+ 	smart_charge_sysfs_remove_group(&pdev->dev);
++	/* Drain sysfs-triggered checks and release our own hold. */
++	WRITE_ONCE(info->online, 0);
++	cancel_delayed_work_sync(&info->smart_charge_work);
++	cancel_delayed_work_sync(&info->smart_soc_limit_work);
++	if (info->soc_limit_enable) {
++		WRITE_ONCE(info->active_soc_limit, 0);
++		smart_charge_set_soc_limit(false);
++	}
+ 	mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL,
+ 					  &info->panel_nb);
+ 
+
+From 669ff87b16e872ef52aefa3ea732720f2f2fa695 Mon Sep 17 00:00:00 2001
+From: Onyx Power Project <kazewwk@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 05:44:05 -0800
+Subject: [PATCH 2/3] power: supply: onyx: add a guarded wired charge hold
+
+---
+ .../include/mca/common/mca_onyx_supply_hold.h |  42 +++
+ drivers/power/supply/mca/mca_common/Makefile  |   2 +-
+ .../mca/mca_common/mca_onyx_supply_hold.c     | 356 ++++++++++++++++++
+ .../charge_pump_ic/sc8581/sc8581.c            |  17 +
+ .../fuelgauge_ic/bq27z561/bq27z561.c          |  30 ++
+ .../mca_qcom_subpmic_proxy.c                  |  20 +-
+ .../strategy_charger/mca_strategy_buckchg.c   |   9 +-
+ .../strategy_charger/mca_strategy_quickchg.c  |  23 +-
+ 8 files changed, 491 insertions(+), 8 deletions(-)
+ create mode 100644 drivers/power/supply/mca/include/mca/common/mca_onyx_supply_hold.h
+ create mode 100644 drivers/power/supply/mca/mca_common/mca_onyx_supply_hold.c
+
+diff --git a/drivers/power/supply/mca/include/mca/common/mca_onyx_supply_hold.h b/drivers/power/supply/mca/include/mca/common/mca_onyx_supply_hold.h
+new file mode 100644
+index 0000000000000..409f9e9bf6b1f
+--- /dev/null
++++ b/drivers/power/supply/mca/include/mca/common/mca_onyx_supply_hold.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MCA_ONYX_SUPPLY_HOLD_H
++#define _MCA_ONYX_SUPPLY_HOLD_H
++
++#include <linux/types.h>
++
++struct device;
++struct mutex;
++struct mca_votable;
++
++#define ONYX_HOLD_CLIENT "onyx_supply_hold"
++
++enum onyx_hold_role { ONYX_BUCK, ONYX_QUICK, ONYX_GAUGE, ONYX_USB, ONYX_CP, ONYX_NR };
++struct onyx_hold_sample {
++	int soc; /* raw percent */
++	int temp; /* deci-C */
++	int ma; /* positive = discharging */
++};
++
++struct onyx_hold_source {
++	struct device *dev;
++	void *data;
++	union {
++		struct mca_votable *buck;
++		struct {
++			struct mutex *lock;
++			bool (*idle)(void *data);
++		} quick;
++		int (*pump_on)(void *data, bool *on);
++		int (*sample)(void *data, struct onyx_hold_sample *s);
++		int (*online)(void *data, int *online);
++	};
++};
++
++/* Called under the quick strategy data_lock at its final start gate. */
++bool onyx_hold_quick_blocked(void);
++void onyx_hold_register(enum onyx_hold_role role,
++			const struct onyx_hold_source *source);
++void onyx_hold_unregister(enum onyx_hold_role role, struct device *dev);
++/* IRQ/GLINK safe: no I/O, voting or sleeping in a transport callback. */
++void onyx_hold_wire_changed(void);
++#endif
+diff --git a/drivers/power/supply/mca/mca_common/Makefile b/drivers/power/supply/mca/mca_common/Makefile
+index 1c3556fe513ec..f323661e2b799 100644
+--- a/drivers/power/supply/mca/mca_common/Makefile
++++ b/drivers/power/supply/mca/mca_common/Makefile
+@@ -1,5 +1,5 @@
+ obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_common.o
+-mca_common-objs := mca_voter.o
++mca_common-objs := mca_voter.o mca_onyx_supply_hold.o
+ 
+ obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_sysfs.o
+ obj-$(CONFIG_XM_POWER_SUPPLY)	+= mca_event.o
+diff --git a/drivers/power/supply/mca/mca_common/mca_onyx_supply_hold.c b/drivers/power/supply/mca/mca_common/mca_onyx_supply_hold.c
+new file mode 100644
+index 0000000000000..27f358943aa1e
+--- /dev/null
++++ b/drivers/power/supply/mca/mca_common/mca_onyx_supply_hold.c
+@@ -0,0 +1,356 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Onyx wired charge hold. No adapter, power-path or charge-pump setters. */
++#include <linux/device.h>
++#include <linux/kobject.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/suspend.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++#include <mca/common/mca_onyx_supply_hold.h>
++#include <mca/common/mca_voter.h>
++
++#define POLL_MS		2000
++#define CURRENT_MA	100
++#define BAD_SAMPLES	3
++
++/* life_lock serializes sysfs lifetime; callbacks take only hold_lock. */
++static DEFINE_MUTEX(life_lock);
++static DEFINE_MUTEX(hold_lock);
++static struct onyx_hold_source src[ONYX_NR];
++static struct kobject *hold_kobj;
++static struct mca_votable *inhibit;
++static bool enabled, ready, suspended, buck_voted, quick_voted;
++static const char *reason = "off";
++static int discharge_samples, charge_samples;
++static atomic_t wire_epoch = ATOMIC_INIT(0);
++static int session_epoch;
++static void hold_poll(struct work_struct *work);
++static DECLARE_DELAYED_WORK(poll_work, hold_poll);
++static void wire_check(struct work_struct *work);
++static DECLARE_WORK(wire_work, wire_check);
++
++bool onyx_hold_quick_blocked(void)
++{
++	return READ_ONCE(enabled) && mca_get_effective_result(inhibit) != 0;
++}
++EXPORT_SYMBOL_GPL(onyx_hold_quick_blocked);
++
++/* MCA commits the ballot before calling hardware, even on callback failure. */
++static int release(const char *why)
++{
++	int rc = 0;
++
++	if (buck_voted)
++		rc = mca_vote(src[ONYX_BUCK].buck, ONYX_HOLD_CLIENT, false, 0);
++	if (quick_voted && mca_vote(inhibit, ONYX_HOLD_CLIENT, false, 0))
++		rc = -EIO;
++	buck_voted = false;
++	quick_voted = false;
++	discharge_samples = charge_samples = 0;
++	reason = rc ? "vote_error" : why;
++	return rc ? -EIO : 0;
++}
++
++static const char *sample(struct onyx_hold_sample *s)
++{
++	int online = -1;
++
++	if (src[ONYX_USB].online(src[ONYX_USB].data, &online) ||
++	    (online != 0 && online != 1))
++		return "sensor_error";
++	if (!online)
++		return "unplugged";
++	if (atomic_read(&wire_epoch) != session_epoch)
++		return "wire_changed";
++	if (src[ONYX_GAUGE].sample(src[ONYX_GAUGE].data, s))
++		return "sensor_error";
++	if (s->temp < 100)
++		return "temp_low";
++	if (s->temp >= 400)
++		return "temp_high";
++	if (s->soc < 30)
++		return "low_soc";
++	return NULL;
++}
++
++static void hold_poll(struct work_struct *work)
++{
++	struct onyx_hold_sample s;
++	const char *why;
++	bool pump = true;
++
++	mutex_lock(&hold_lock);
++	if (!buck_voted)
++		goto out;
++	why = sample(&s);
++	if (!why && src[ONYX_CP].pump_on(src[ONYX_CP].data, &pump))
++		why = "sensor_error";
++	if (!why && pump)
++		why = "fast_active";
++	if (!why && (!onyx_hold_quick_blocked() ||
++		     mca_get_effective_result(src[ONYX_BUCK].buck) != 0))
++		why = "vote_error";
++	if (!why) {
++		discharge_samples = s.ma >= CURRENT_MA ? discharge_samples + 1 : 0;
++		charge_samples = s.ma <= -CURRENT_MA ? charge_samples + 1 : 0;
++		if (discharge_samples >= BAD_SAMPLES)
++			why = "discharging";
++		else if (charge_samples >= BAD_SAMPLES)
++			why = "still_charging";
++	}
++	if (why)
++		release(why);
++	else
++		schedule_delayed_work(&poll_work, msecs_to_jiffies(POLL_MS));
++out:
++	mutex_unlock(&hold_lock);
++}
++
++static void wire_check(struct work_struct *work)
++{
++	int online = -1;
++
++	mutex_lock(&hold_lock);
++	if (buck_voted && atomic_read(&wire_epoch) != session_epoch) {
++		int rc = src[ONYX_USB].online(src[ONYX_USB].data, &online);
++
++		release(rc || (online != 0 && online != 1) ? "sensor_error" :
++			online ? "wire_changed" : "unplugged");
++	}
++	mutex_unlock(&hold_lock);
++}
++
++void onyx_hold_wire_changed(void)
++{
++	if (READ_ONCE(enabled)) {
++		atomic_inc(&wire_epoch);
++		if (READ_ONCE(ready))
++			schedule_work(&wire_work);
++	}
++}
++EXPORT_SYMBOL_GPL(onyx_hold_wire_changed);
++
++static int acquire(void)
++{
++	struct onyx_hold_sample s;
++	const char *why;
++	bool pump = true;
++	int rc;
++
++	if (!ready || suspended) {
++		reason = suspended ? "suspended" : "sensor_error";
++		return -ENODEV;
++	}
++	if (buck_voted)
++		return 0; /* A duplicate write must not reset the safety counters. */
++	session_epoch = atomic_read(&wire_epoch);
++	why = sample(&s);
++	if (why) {
++		reason = why;
++		return -EAGAIN;
++	}
++	/* Do not force-stop CP: the OEM teardown can request fixed 5 then 9 V. */
++	if (!mutex_trylock(src[ONYX_QUICK].quick.lock)) {
++		reason = "fast_active";
++		return -EBUSY;
++	}
++	if (src[ONYX_CP].pump_on(src[ONYX_CP].data, &pump)) {
++		reason = "sensor_error";
++		rc = -EIO;
++	} else if (pump || !src[ONYX_QUICK].quick.idle(src[ONYX_QUICK].data)) {
++		reason = "fast_active";
++		rc = -EBUSY;
++	} else {
++		quick_voted = true;
++		rc = mca_vote(inhibit, ONYX_HOLD_CLIENT, true, 1);
++		if (rc || !onyx_hold_quick_blocked()) {
++			release("vote_error");
++			rc = -EIO;
++		}
++	}
++	mutex_unlock(src[ONYX_QUICK].quick.lock);
++	if (rc)
++		return rc;
++	/* Roll back even if the buck election's hardware callback fails. */
++	buck_voted = true;
++	rc = mca_vote(src[ONYX_BUCK].buck, ONYX_HOLD_CLIENT, true, 0);
++	/* A numerically unchanged election need not have run its hardware callback.
++	 * Replay only the current aggregate; never enable a path around other voters.
++	 */
++	if (rc || mca_get_effective_result(src[ONYX_BUCK].buck) != 0 ||
++	    mca_rerun_election(src[ONYX_BUCK].buck)) {
++		release("vote_error");
++		return -EIO;
++	}
++	if (atomic_read(&wire_epoch) != session_epoch) {
++		release("wire_changed");
++		return -EAGAIN;
++	}
++	reason = "holding";
++	mod_delayed_work(system_wq, &poll_work, msecs_to_jiffies(POLL_MS));
++	return 0;
++}
++
++static ssize_t request_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&hold_lock);
++	n = sysfs_emit(buf, "%d\n", buck_voted && quick_voted);
++	mutex_unlock(&hold_lock);
++	return n;
++}
++
++static ssize_t request_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	int rc = 0;
++
++	if ((count != 1 && (count != 2 || buf[1] != '\n')) ||
++	    (buf[0] != '0' && buf[0] != '1'))
++		return -EINVAL;
++	mutex_lock(&hold_lock);
++	if (buf[0] == '0')
++		rc = release("off");
++	else
++		rc = acquire();
++	mutex_unlock(&hold_lock);
++	return rc < 0 ? rc : (ssize_t)count;
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	ssize_t n;
++	bool held;
++
++	mutex_lock(&hold_lock);
++	held = buck_voted && quick_voted;
++	n = sysfs_emit(buf, "requested=%d voted=%d reason=%s\n", held, held, reason);
++	mutex_unlock(&hold_lock);
++	return n;
++}
++
++static struct kobj_attribute request_attr = __ATTR_RW(request);
++static struct kobj_attribute status_attr = __ATTR_RO(status);
++static struct attribute *hold_attrs[] = { &request_attr.attr, &status_attr.attr, NULL };
++static const struct attribute_group hold_group = { .attrs = hold_attrs };
++
++void onyx_hold_register(enum onyx_hold_role role,
++			const struct onyx_hold_source *source)
++{
++	int i;
++
++	if (!READ_ONCE(enabled))
++		return;
++	mutex_lock(&life_lock);
++	mutex_lock(&hold_lock);
++	if (src[role].dev)
++		goto out;
++	src[role] = *source;
++	for (i = 0; i < ONYX_NR; i++)
++		if (!src[i].dev)
++			goto out;
++	/* Creation can remove an already-visible attribute on partial failure.
++	 * Such a removal must not wait on a reader blocked by our hold_lock.
++	 * life_lock keeps providers stable; acquire() still requires ready.
++	 */
++	mutex_unlock(&hold_lock);
++	hold_kobj = kobject_create_and_add("onyx_supply_hold", kernel_kobj);
++	if (hold_kobj && !sysfs_create_group(hold_kobj, &hold_group)) {
++		mutex_lock(&hold_lock);
++		reason = "off";
++		WRITE_ONCE(ready, true);
++		mutex_unlock(&hold_lock);
++	} else {
++		kobject_put(hold_kobj);
++		hold_kobj = NULL;
++		dev_warn(source->dev, "wired hold attributes unavailable\n");
++	}
++	mutex_unlock(&life_lock);
++	return;
++out:
++	mutex_unlock(&hold_lock);
++	mutex_unlock(&life_lock);
++}
++EXPORT_SYMBOL_GPL(onyx_hold_register);
++
++void onyx_hold_unregister(enum onyx_hold_role role, struct device *dev)
++{
++	struct kobject *old = NULL;
++
++	mutex_lock(&life_lock);
++	mutex_lock(&hold_lock);
++	if (src[role].dev == dev) {
++		WRITE_ONCE(ready, false);
++		release("sensor_error");
++		memset(&src[role], 0, sizeof(src[role]));
++		old = hold_kobj;
++		hold_kobj = NULL;
++	}
++	mutex_unlock(&hold_lock);
++	/* Removing sysfs may wait for a store that needs hold_lock. */
++	if (old) {
++		sysfs_remove_group(old, &hold_group);
++		kobject_put(old);
++	}
++	mutex_unlock(&life_lock);
++}
++EXPORT_SYMBOL_GPL(onyx_hold_unregister);
++
++static int hold_pm(struct notifier_block *nb, unsigned long event, void *arg)
++{
++	mutex_lock(&hold_lock);
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		suspended = true;
++		if (buck_voted)
++			release("suspended");
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		suspended = false;
++		break;
++	}
++	mutex_unlock(&hold_lock);
++	return NOTIFY_OK;
++}
++static struct notifier_block hold_pm_nb = { .notifier_call = hold_pm };
++
++static int __init onyx_hold_init(void)
++{
++	const char *model;
++
++	if (of_property_read_string(of_root, "model", &model) ||
++	    strcmp(model, "Qualcomm Technologies, Inc. Onyx based on SM8735"))
++		return 0;
++	/* No callback: this private vote only prevents entrance to fast charge. */
++	inhibit = mca_create_votable("onyx_quick_inhibit", MCA_VOTE_OR,
++				     NULL, 0, NULL);
++	if (!IS_ERR_OR_NULL(inhibit)) {
++		if (!register_pm_notifier(&hold_pm_nb))
++			WRITE_ONCE(enabled, true);
++		else
++			mca_destroy_votable(inhibit);
++	}
++	return 0; /* This optional interface must never prevent OEM probing. */
++}
++module_init(onyx_hold_init);
++
++static void __exit onyx_hold_exit(void)
++{
++	if (!READ_ONCE(enabled))
++		return;
++	WRITE_ONCE(enabled, false);
++	unregister_pm_notifier(&hold_pm_nb);
++	cancel_work_sync(&wire_work);
++	cancel_delayed_work_sync(&poll_work);
++	mca_destroy_votable(inhibit);
++}
++module_exit(onyx_hold_exit);
+diff --git a/drivers/power/supply/mca/mca_hardware_ic/charge_pump_ic/sc8581/sc8581.c b/drivers/power/supply/mca/mca_hardware_ic/charge_pump_ic/sc8581/sc8581.c
+index de46d01b6d29f..9eae86e34fcbe 100644
+--- a/drivers/power/supply/mca/mca_hardware_ic/charge_pump_ic/sc8581/sc8581.c
++++ b/drivers/power/supply/mca/mca_hardware_ic/charge_pump_ic/sc8581/sc8581.c
+@@ -21,6 +21,7 @@
+ #include "inc/sc8581_reg.h"
+ #include "inc/sc8581.h"
+ #include <mca/common/mca_log.h>
++#include <mca/common/mca_onyx_supply_hold.h>
+ #include <mca/common/mca_event.h>
+ #include <linux/version.h>
+ #include <mca/common/mca_parse_dts.h>
+@@ -333,6 +334,15 @@ static int sc8581_check_charge_enabled(struct sc8581_device *bq, bool *enabled)
+ 	return ret;
+ }
+ 
++static int onyx_pump_on(void *data, bool *on)
++{
++	struct sc8581_device *bq = data;
++
++	if (!READ_ONCE(bq->i2c_is_working))
++		return -EIO;
++	return sc8581_check_charge_enabled(bq, on);
++}
++
+ static int sc8581_enable_qb(struct sc8581_device *bq, bool enable)
+ {
+ 	int ret = 0;
+@@ -2571,6 +2581,11 @@ static int sc8581_probe(struct i2c_client *client,
+ 	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_CP_MASTER_IC,
+ 				    &g_sc8581_log_ops, bq);
+ 	device_init_wakeup(bq->dev, true);
++	if (bq->cp_role == CP_ROLE_MASTER &&
++	    of_device_is_compatible(bq->dev->of_node, "sc8581"))
++		onyx_hold_register(ONYX_CP, &(struct onyx_hold_source) {
++			.dev = bq->dev, .data = bq, .pump_on = onyx_pump_on,
++		});
+ 	mca_log_err("%s probe success %d\n", bq->log_tag, ret);
+ 
+ 	return 0;
+@@ -2620,6 +2635,8 @@ static void sc8581_remove(struct i2c_client *client)
+ 	struct sc8581_device *bq = i2c_get_clientdata(client);
+ 	int ret = 0;
+ 
++	onyx_hold_unregister(ONYX_CP, bq->dev);
++
+ 	ret = cp_enable_adc(bq, false);
+ 	if (ret)
+ 		mca_log_err("%s failed to disable ADC\n", bq->log_tag);
+diff --git a/drivers/power/supply/mca/mca_hardware_ic/fuelgauge_ic/bq27z561/bq27z561.c b/drivers/power/supply/mca/mca_hardware_ic/fuelgauge_ic/bq27z561/bq27z561.c
+index 2cd4ece9d20cb..31d9a7d7b0770 100644
+--- a/drivers/power/supply/mca/mca_hardware_ic/fuelgauge_ic/bq27z561/bq27z561.c
++++ b/drivers/power/supply/mca/mca_hardware_ic/fuelgauge_ic/bq27z561/bq27z561.c
+@@ -28,6 +28,7 @@
+ #include <linux/version.h>
+ #include <mca/platform/platform_fg_ic_ops.h>
+ #include <mca/common/mca_log.h>
++#include <mca/common/mca_onyx_supply_hold.h>
+ #include <mca/common/mca_parse_dts.h>
+ #include <mca/smartchg/smart_chg_class.h>
+ #include <linux/unistd.h>
+@@ -6105,6 +6106,29 @@ static int fg_get_one_average_current(void *data, int *val)
+ 	return 0;
+ }
+ 
++/* Unlike the public FG getters, never substitute fake or last-good values. */
++static int onyx_fg_sample(void *data, struct onyx_hold_sample *s)
++{
++	struct bq_fg_chip *bq = data;
++	u16 temp, curr, soc;
++
++	if (READ_ONCE(bq->fg_error) || READ_ONCE(bq->ota_update_flag) ||
++	    READ_ONCE(bq->fake_temp) != FG_FAKE_TEMP_NONE ||
++	    atomic_read(&bq->pm_suspend) || atomic_read(&bq->digest_in_process))
++		return -EIO;
++	if (fg_read_word(bq, bq->regs[BQ_FG_REG_TEMP], &temp) < 0 ||
++	    fg_read_word(bq, bq->regs[BQ_FG_REG_CN], &curr) < 0 ||
++	    fg_read_word(bq, bq->regs[BQ_FG_REG_SOC], &soc) < 0)
++		return -EIO;
++	s->temp = (int)temp - 2730;
++	s->ma = -(int)(s16)curr;
++	s->soc = soc;
++	if (s->temp < FG_TEMP_LOW_TH || s->temp > FG_TEMP_HIGH_TH ||
++	    s->ma < FG_CURR_LOW_TH || s->ma > FG_CURR_HIGH_TH || soc > 100)
++		return -ERANGE;
++	return 0;
++}
++
+ static struct fuelguage_ic_ops g_bq_fg_ops = {
+ 	.fg_ic_probe_ok = fg_read_one_probe_ok,
+ 	.fg_ic_get_batt_info = fg_read_batt_info,
+@@ -6327,6 +6351,11 @@ static int bq_fg_probe(struct i2c_client *client, const struct i2c_device_id *id
+ 	mca_log_err("FuelGaugw probe successfully, role = %u\n", bq->dev_role);
+ 
+ 	fg_force_sim_soh_if_needed(bq);
++	if (bq->dev_role == FG_IC_MASTER &&
++	    of_device_is_compatible(bq->dev->of_node, "ti,bq27z561_master"))
++		onyx_hold_register(ONYX_GAUGE, &(struct onyx_hold_source) {
++			.dev = bq->dev, .data = bq, .sample = onyx_fg_sample,
++		});
+ out:
+ 	fg_sysfs_create_group(bq);
+ 	i2c_set_clientdata(client, bq);
+@@ -6377,6 +6406,7 @@ static void bq_fg_remove(struct i2c_client *client)
+ {
+ 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
+ 
++	onyx_hold_unregister(ONYX_GAUGE, bq->dev);
+ 	mutex_destroy(&bq->data_lock);
+ 	mutex_destroy(&bq->i2c_rw_lock);
+ 	fg_sysfs_remove_group(bq->sysfs_dev);
+diff --git a/drivers/power/supply/mca/mca_qcom_subpmic_proxy/mca_qcom_subpmic_proxy.c b/drivers/power/supply/mca/mca_qcom_subpmic_proxy/mca_qcom_subpmic_proxy.c
+index c00468c05e3ca..a32adfebec597 100644
+--- a/drivers/power/supply/mca/mca_qcom_subpmic_proxy/mca_qcom_subpmic_proxy.c
++++ b/drivers/power/supply/mca/mca_qcom_subpmic_proxy/mca_qcom_subpmic_proxy.c
+@@ -15,6 +15,7 @@
+ #include <linux/pm_wakeup.h>
+ 
+ #include <mca/common/mca_log.h>
++#include <mca/common/mca_onyx_supply_hold.h>
+ #include <mca/common/mca_event.h>
+ #include <mca/common/mca_hwid.h>
+ #include <mca/common/mca_parse_dts.h>
+@@ -433,6 +434,12 @@ static int qcom_subpmic_get_otg_boost_enable_status(void *data, int *val)
+ 					sizeof(*val));
+ }
+ 
++static int onyx_usb_online(void *data, int *online)
++{
++	return mca_adsp_glink_read_prop(SUBPMIC_PROP_USB_ONLINE, online,
++				       sizeof(*online));
++}
++
+ static int qcom_subpmic_get_online(void *data, int *online)
+ {
+ 	struct qcom_subpmic *sc = data;
+@@ -550,9 +557,8 @@ static int qcom_subpmic_enable_charging(void *data, bool en)
+ 	u8 val = en;
+ 
+ 	mca_log_info("enable charging: %d\n", en & 1);
+-	mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
+-				  sizeof(val));
+-	return 0;
++	return mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
++					sizeof(val));
+ }
+ 
+ static int qcom_subpmic_set_buck_fsw(void *data, int khz)
+@@ -856,6 +862,7 @@ static void qcom_subpmic_update_usb_type_work(struct work_struct *work)
+ 		mca_log_err("usb online: %d\n", usb_online);
+ 		sc->online = usb_online;
+ 		if (usb_online == 0) {
++			onyx_hold_wire_changed();
+ 			protocol_class_pd_set_pd_active(0, 0);
+ 			mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
+ 					       MCA_EVENT_USB_DISCONNECT, NULL);
+@@ -1008,6 +1015,7 @@ static void qcom_subpmic_glink_down_cb(void *priv)
+ 
+ 	mca_log_info("glink down\n");
+ 	sc->glink_down = 1;
++	onyx_hold_wire_changed();
+ 	mca_event_block_notify(MCA_EVENT_CHARGE_STATUS,
+ 			       SUBPMIC_RAW_CODE_GLINK_DOWN, NULL);
+ }
+@@ -1068,6 +1076,8 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
+ 
+ 	switch (notify_type) {
+ 	case SUBPMIC_NOTIFY_USB_TYPE:
++		/* An unplug/replug can be coalesced by update_usb_type_work. */
++		onyx_hold_wire_changed();
+ 		queue_delayed_work(system_wq, &sc->update_usb_type_work, 0);
+ 		break;
+ 	case SUBPMIC_NOTIFY_CHARGE_TYPE:
+@@ -1286,6 +1296,9 @@ static int qcom_subpmic_probe(struct platform_device *pdev)
+ 
+ 	queue_delayed_work(system_wq, &sc->update_usb_type_work, 0);
+ 	queue_delayed_work(system_wq, &sc->sync_cfg_work, msecs_to_jiffies(25));
++	onyx_hold_register(ONYX_USB, &(struct onyx_hold_source) {
++		.dev = &pdev->dev, .data = sc, .online = onyx_usb_online,
++	});
+ 	mca_log_err("probe ok\n");
+ 	return 0;
+ 
+@@ -1297,6 +1310,7 @@ static int qcom_subpmic_probe(struct platform_device *pdev)
+ 
+ static int qcom_subpmic_remove(struct platform_device *pdev)
+ {
++	onyx_hold_unregister(ONYX_USB, &pdev->dev);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_buckchg.c b/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_buckchg.c
+index 87a492b5c31ab..5b8125c50a65c 100644
+--- a/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_buckchg.c
++++ b/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_buckchg.c
+@@ -32,6 +32,7 @@
+ #include <mca/common/mca_parse_dts.h>
+ #include <mca/common/mca_voter.h>
+ #include <mca/common/mca_log.h>
++#include <mca/common/mca_onyx_supply_hold.h>
+ #include <mca/common/mca_event.h>
+ #include <mca/common/mca_charge_interface.h>
+ #include <mca/strategy/strategy_class.h>
+@@ -2070,7 +2071,7 @@ strategy_buckchg_check_charge_volt(struct strategy_buckchg_dev *info)
+ 		mca_vote(info->input_limit_voter, "non_compliant_qc", true,
+ 			 1500);
+ 		strategy_class_buckchg_ops_set_chg(info, false);
+-		strategy_class_buckchg_ops_set_chg(info, true);
++		mca_rerun_election(info->chg_enable_voter);
+ 		mca_log_err("restart aicl and recover buck charging\n");
+ 		platform_class_buckchg_ops_set_rerun_aicl(MAIN_BUCK_CHARGER,
+ 							  true);
+@@ -2608,7 +2609,7 @@ static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
+ 		if (chg_en &&
+ 		    info->proc_data.chg_status == MCA_BUCK_CHG_NO_CHARGING) {
+ 			strategy_class_buckchg_ops_set_chg(info, false);
+-			strategy_class_buckchg_ops_set_chg(info, true);
++			mca_rerun_election(info->chg_enable_voter);
+ 			mca_log_err("recover buck charging\n");
+ 		}
+ 	}
+@@ -3468,12 +3469,16 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
+ 	mca_log_err("androidboot.mode=%d\n", mca_log_get_charge_boot_mode());
+ 
+ 	info->strategy_init_done = 1;
++	onyx_hold_register(ONYX_BUCK, &(struct onyx_hold_source) {
++		.dev = &pdev->dev, .buck = info->chg_enable_voter,
++	});
+ 	mca_log_err("probe success\n");
+ 	return 0;
+ }
+ 
+ static int strategy_buckchg_class_remove(struct platform_device *pdev)
+ {
++	onyx_hold_unregister(ONYX_BUCK, &pdev->dev);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_quickchg.c b/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_quickchg.c
+index 49e89e7c1af0e..e13acae9c03b0 100644
+--- a/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_quickchg.c
++++ b/drivers/power/supply/mca/mca_strategy/strategy_charger/mca_strategy_quickchg.c
+@@ -32,6 +32,7 @@
+ #include <mca/common/mca_parse_dts.h>
+ #include <mca/common/mca_event.h>
+ #include <mca/common/mca_log.h>
++#include <mca/common/mca_onyx_supply_hold.h>
+ #include <mca/common/mca_voter.h>
+ #include <mca/common/mca_sysfs.h>
+ #include <mca/common/mca_charge_interface.h>
+@@ -2063,7 +2064,8 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
+ 	int ret;
+ 	bool cp_present = false;
+ 
+-	if (info->proc_data.charge_flag == MCA_QUICK_CHG_STS_CHARGING)
++	if (onyx_hold_quick_blocked() ||
++	    info->proc_data.charge_flag == MCA_QUICK_CHG_STS_CHARGING)
+ 		return;
+ 
+ 	// quick charge driver is slow to load on power up, may miss the first charger plug-in event
+@@ -2165,7 +2167,9 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
+ 	mca_quick_charge_update_work_mode_para(info);
+ 	mutex_lock(&info->data_lock);
+ 	mca_log_info("Acquire mutex_lock\n");
+-	mca_quick_charge_start_charging(info);
++	/* Admission and start share data_lock: no check-then-start race. */
++	if (!onyx_hold_quick_blocked())
++		mca_quick_charge_start_charging(info);
+ 	mutex_unlock(&info->data_lock);
+ 	mca_log_info("Release mutex_lock\n");
+ }
+@@ -5607,6 +5611,16 @@ static struct mca_smartchg_if_ops g_quickchg_smartchg_if_ops = {
+ 	.set_pwr_boost_sts = strategy_quickchg_smartchg_pwr_boost_sts_callback,
+ };
+ 
++/* Read under data_lock; the sole start path holds the same mutex. */
++static bool onyx_quick_idle(void *data)
++{
++	struct mca_quick_charge_info *info = data;
++
++	return info->cp_type == MCA_CP_TYPE_SINGLE &&
++	       READ_ONCE(info->proc_data.charge_flag) ==
++			MCA_QUICK_CHG_STS_NO_CHARGING;
++}
++
+ static int mca_quick_charge_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+@@ -5691,6 +5705,10 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
+ 	ret = register_reboot_notifier(&info->shutdown_notifier);
+ 	if (ret < 0)
+ 		mca_log_err("register reboot notify failed\n");
++	onyx_hold_register(ONYX_QUICK, &(struct onyx_hold_source) {
++		.dev = &pdev->dev, .data = info,
++		.quick = { .lock = &info->data_lock, .idle = onyx_quick_idle },
++	});
+ 	mca_log_err("probe end\n");
+ 
+ 	return 0;
+@@ -5698,6 +5716,7 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
+ 
+ static int mca_quick_charge_remove(struct platform_device *pdev)
+ {
++	onyx_hold_unregister(ONYX_QUICK, &pdev->dev);
+ 	mca_quick_charge_remove_group(&pdev->dev);
+ 	return 0;
+ }
+
+From e408f66d735638247353b3d40e45f13642cbd101 Mon Sep 17 00:00:00 2001
+From: Onyx Power Project <kazewwk@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 06:11:59 -0800
+Subject: [PATCH 3/3] power: mca: skip unused CSD-only fuel gauge snapshots
+
+---
+ drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c b/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c
+index ef4e34ddd0ce7..6f6598cc0a933 100644
+--- a/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c
++++ b/drivers/power/supply/mca/mca_smart_charge/mca_smart_charge.c
+@@ -781,7 +781,7 @@ static int handle_smart_night_message(int val)
+ 
+ 	info->smart_night_val = val;
+ 	mca_log_info("smart_night_val is %d\n", !!val);
+-	if (val)
++	if (val && info->support_csd)
+ 		strategy_class_fg_ops_get_rsoc(&info->night_enable_rsoc);
+ 	if (!!val == 1 || !!val == 0) {
+ 		info->smart_chg_data.smart_chgcfg[SMART_CHG_NIGHT].enable = val;
+@@ -1104,7 +1104,8 @@ static int mca_smart_charge_process_event(int event, int value, void *data)
+ 		fallthrough;
+ 	case MCA_EVENT_USB_CONNECT:
+ 		WRITE_ONCE(info->online, 1);
+-		strategy_class_fg_ops_get_rsoc(&info->plugin_rsoc);
++		if (info->support_csd)
++			strategy_class_fg_ops_get_rsoc(&info->plugin_rsoc);
+ 		smart_charge_plugin_or_plugout_reset(info);
+ 		cancel_delayed_work_sync(&info->smart_charge_work);
+ 		schedule_delayed_work(&info->smart_charge_work, 0);

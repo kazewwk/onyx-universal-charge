@@ -25,6 +25,10 @@
 | 01:52 | 读 `/proc/version` | 核对内核来源 | 真实版本 `6.6.142-4k-ge408f66d7356-dirty (root@kazewwk)`，clang 22.0.2，2026-11-29 编译；`uname -r` 的 `gd0881fd79058` 为 SUSFS 伪装。`CONFIG_KPM=y` |
 | 01:53 | GitHub 公开 API 查询构建者名对应账号 | 找自编译内核源码 | 候选 `kazewwk/onyx-crdroid-kernel`（17.0 分支，fork），待用户登录后核实 |
 | 01:55 | Codex 后台起草 `docs/00_recon_report.md` | 报告初稿 | 进行中 |
+| 01:52 | 安装 GitHub CLI 2.106.0（官方 zip，sha256 与 release checksums 一致，exe 签名 GitHub 有效）到 `%LOCALAPPDATA%\Programs\gh` | 建公开仓库用 | 待用户 `gh auth login` |
+| 01:53 | `su -c "cat /dev/block/by-name/boot_a > /data/local/tmp/ouc/kernel/boot_a.img"` + 两端 sha256 + `adb pull` | 用户要求：提取手机内核与 GitHub 源码核对（只读分区） | boot_a 96 MiB，三方 sha256 一致 `59bb1917…33998`，存 `backup/kernel_check/`（不入库） |
+| 01:54 | 按 boot v4 头切出内核（kernel_size 37367408），grep 版本串 | 核对内核来源 | 镜像内 `6.6.142-4k-ge408f66d7356-dirty (root@kazewwk) #10 2026-11-29`，与 /proc/version 一致；无 `gd0881…` 串 |
+| 01:55 | GitHub API：commits/branches/compare；浅克隆 17.0 列 MCA 目录；下载 `17.0...power/onyx-13.1-oss` 补丁 | 核对源码 | e408f66d7356 = `power/onyx-13.1-oss` HEAD；17.0 分支含完整 MCA 源码（171 文件）；运行中的 mca 模块 scmversion = 17.0 的 d0881fd79058。详见 `recon/source_check_0.6.md` |
 
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 

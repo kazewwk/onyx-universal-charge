@@ -89,6 +89,17 @@
 | 06:15 | `git commit` b55ee5d；`git push` | 阶段 4 入库 | 推送被拒：OAuth token 缺 `workflow` 权限，不能改 `.github/workflows/` |
 | 06:15–06:25 | `gh auth refresh -h github.com -s workflow`（设备码流程，用户在浏览器面板里授权） | 补 `workflow` 权限 | 第一次没弹窗、代码过期，重开后用户授权成功 |
 | 06:20 | 改 `docs/03`，写 `docs/04_implementation.md`、`CHANGELOG.md`，重写 README | 阶段 3 更正与阶段 4 报告 | 更正：QC3 A 类走 Buck 9 V、原厂限 1600 mA（第一版误判为「不改」）；充电宝读到的 8 V 是带载压降而非电荷泵 |
+| 06:25–06:30 | 推送 d4b3c92、37e91fa；CI run 47126556920、47126945175 | 测试 + 从源码编译 KPM | 全部通过；第一次编译有一条 `-Wmaybe-uninitialized` 误报，解析器入口清零字段后消除；产物 sha256 核对一致（`ouc.kpm` `1e90ffd0…510e45`） |
+
+## 2026-12-03 阶段 5：手机上的功能验证（用户回复「确认」后执行；接电脑口 SDP，OUC 不会提升）
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 06:33 | `adb push ouc.kpm` + 手机端 `sha256sum` | 传 CI 产物 | 与 CI 一致 |
+| 06:33 | `ksud kpm load /data/local/tmp/ouc/ouc.kpm` | 加载 | 成功；dmesg `ouc: monitor hook installed, lease off` |
+| 06:33 | `ksud kpm control ouc status` / `skips` | 签名与挂钩 | 状态字 3（签名匹配、已挂钩、无租约），skips 0 |
+| 06:33 | `lease 3000 1 1600 3000 1200 2600 1600`（**原厂原值**）每 2 s 续 6 次 | 走一遍写入路径但数值不变 | 状态字 15 → 271：约 10 s 后出现第一次写入（SDP 下 MCA 监控周期较长）；停止续租 5 s 后租约位清零（259）；skips 仍为 0 |
+| 06:34 | `ksud kpm unload ouc` | 卸载 | 成功；dmesg `ouc: monitor hook removed`，没有「跳过最终写回」的报错；`kpm list` 为空 |
 
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 

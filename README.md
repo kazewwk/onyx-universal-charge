@@ -2,19 +2,54 @@
 
 面向 **Redmi Turbo 4 Pro / POCO F7（代号 onyx，骁龙 8s Gen 4 / SM8735）** 的第三方协议充电优化项目。
 
-> **当前状态：阶段 0（只读体检）报告已发布：[docs/00_recon_report.md](docs/00_recon_report.md)，原厂限值表见 [docs/00_dt_limits.md](docs/00_dt_limits.md)。阶段 0 已完成，等待维护者确认后才进入阶段 1。仓库里还没有任何可安装的东西。**
-> 请不要把这里的任何内容刷进手机，除非对应阶段的报告已经发布并说明了回滚方式。
+> **当前状态：v0.1.0 代码完成，电脑端测试通过，还没有在手机上加载过，也没有任何充电实测。** 所有提速数字都是按源码推算的**估算**。
+> 需要 SukiSU（支持 KPM）。不刷任何分区，卸载 KPM 即还原。
 
-## 目标
+## 它做什么
 
-- 原厂 MiPPS 90 W 快充、全部温控与电气保护**保持不变**。
-- 优化 QC2/QC3、PD 固定档、公版 PPS 的实际选档，**修复有证据的错误软件限流**，在充电器与线材宣告能力范围内尽量用满功率。
-- 提供 WebUI：手动选档、电流上限、目标值，并实时显示当前生效的限制来源。
-- 用实测电压、电流、温度、充电耗时证明效果（改前/改后对比），不是只改快充显示。
+小米 MCA 充电框架给第三方充电器的 Buck 通路默认电流偏保守。OUC 用一个 KPM 热补丁，**只在原厂上限之内**把这几个默认值调高，并按温度自动降档：
 
-一句话原则：**去掉不合理的软件限制，不拆任何安全保护。**
+| 充电器 | 原厂（输入 / 电池 mA） | OUC 满档 | 预期（估算，温控档位 0，电池 3.9 V） |
+|---|---|---|---|
+| 第三方 PD 固定档（9 V，无 PPS） | 1600 / 3000 | 2000 / 3600 | 约 13.0 W → 15.6 W |
+| QC3 A 类（9 V） | 1600 / 3600 | 2000 / 3600（电池电流不动） | 约 14.4 W → 15.6 W |
+| QC2（9 V） | 1200 / 2600 | 1600 / 3600 | 约 10.8 W → 14.4 W |
+| 小米 MiPPS、公版 PPS、QC3 B 类 / QC3.5 | — | **不介入**，完全原厂 | — |
 
-最终生效限流 = min(充电器宣告能力, 线材能力, 原厂温控/电池允许值, 原厂该硬件通路上限, 用户设定)。用户设定只能在这个范围内往下调或选档，永远不能突破。
+温度分档（实际电流还要和原厂温控取较小值）：
+
+| 档 | 条件 |
+|---|---|
+| 满档 | 电池 15–38 ℃ 且接口 < 42 ℃ |
+| 中档（PD 1800 / 3300，QC3 1800，QC2 1400 / 3300） | 电池 38–42 ℃ 或接口 42–50 ℃ |
+| 回原厂 | 电池 ≥ 42 ℃、接口 ≥ 50 ℃、电池 < 15 ℃、电量 ≥ 80 % |
+
+降档立即生效；温度回落后稳定 30 秒才升档。
+
+一句话原则：**去掉不合理的软件限制，不拆任何安全保护。** 原厂温控、JEITA、过压过流、截止电压电流、电量计全部不动。
+
+## 安装与使用
+
+1. 从 [Actions](../../actions) 最新一次成功构建下载 `ouc-v0.1.0.zip`，核对 `SHA256SUMS`。
+2. 在 SukiSU 管理器里安装模块，重启。
+3. 打开模块的 WebUI：
+   - 打开「自动优化」即开始工作。插上充电器后看顶部徽标：「OUC 已介入 · 满档」或「原厂策略」，下面写明原因。
+   - 「持久化」默认关闭：不勾选，重启后回到原厂。
+   - 「恢复原厂」立即撤销提升并卸载 KPM。
+4. 命令行（root）：`/data/adb/modules/ouc/bin/ouc-ctl.sh status | enable | disable | restore`。
+
+已装 `onyxcharge` 等其他充电模块时，建议先停用，避免互相覆盖。
+
+## 回滚
+
+| 级别 | 方法 |
+|---|---|
+| L0 | WebUI「恢复原厂」，或停用 / 卸载模块 |
+| L1 | `ksud kpm unload ouc` |
+| L2 | SukiSU 安全模式：开机第一屏后连续按放音量下键 ≥ 3 次 |
+| L3 / L4 | OUC 不写分区，用不到；备份与脚本见 [docs/01_backup_rollback.md](docs/01_backup_rollback.md) |
+
+脚本：`scripts/rollback.sh` / `scripts/rollback.bat`。
 
 ## 安全红线（摘要）
 
@@ -30,34 +65,42 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 0 | 手机只读体检、充电栈地图、源码匹配 | 完成，待确认 |
-| 1 | 备份与分级回滚基线 | 未开始 |
-| 2 | 改动前基线实测 | 未开始 |
-| 3 | 定位瓶颈、选择技术路线（需维护者选择） | 未开始 |
-| 4 | 实现（KPM / 模块 / WebUI） | 未开始 |
-| 5 | 改后验证 | 未开始 |
+| 0 | 手机只读体检、充电栈地图、源码匹配 | 完成：[00_recon_report.md](docs/00_recon_report.md)、[00_dt_limits.md](docs/00_dt_limits.md) |
+| 1 | 备份与分级回滚基线 | 完成：[01_backup_rollback.md](docs/01_backup_rollback.md) |
+| 2 | 改动前基线实测 | 用户决定跳过充电实测：[02_baseline.md](docs/02_baseline.md) |
+| 3 | 定位瓶颈、选择技术路线 | 完成，路线 B（KPM）：[03_diagnosis_and_plan.md](docs/03_diagnosis_and_plan.md) |
+| 4 | 实现（KPM / 模块 / WebUI） | 代码与电脑端测试完成：[04_implementation.md](docs/04_implementation.md) |
+| 5 | 改后验证 | 未开始：只能做手机上的功能验证，没有充电实测 |
 | 6 | 交付 | 未开始 |
 
-每个阶段结束都会停下，发布报告后再进入下一阶段。
+## 已知限制
+
+- 没有改前 / 改后实测，收益是估算。
+- PD 固定档沿用原厂 9 V 选档；12 / 15 / 20 V 固定档、手动选档不在 v0.1.0 范围内。
+- MiPPS、公版 PPS、QC3 B 类 / QC3.5 走电荷泵，全部沿用原厂策略。
+- 原厂温控档位 ≥ 1（亮屏、发热）时，温控那一票通常比 OUC 更低，OUC 不起作用。这是有意的。
+- 温度、SOC、充电器类型任一不可读时，OUC 不介入。
 
 ## 目录
 
 ```
+kpm/         KPM 源码（GPL-2.0）
+module/      SukiSU 模块：守护进程、策略、WebUI
+tests/       电脑端测试
+scripts/     构建与分级回滚脚本
 docs/        任务说明与各阶段报告
-tools/recon/ 阶段 0 只读采集脚本（手机端只写 /data/local/tmp/ouc/）
+tools/       阶段 0–2 的只读采集与记录脚本（手机端只写 /data/local/tmp/ouc/）
 recon/       源码核对记录；原始采集数据只保存在本地，不入库
 WORKLOG.md   每条命令、目的、结果摘要
 ```
 
-## 已知背景（阶段 0 初步结论，以报告为准）
+## 构建
 
-- 运行内核来自 [kazewwk/onyx-crdroid-kernel](https://github.com/kazewwk/onyx-crdroid-kernel)（fork 自 crDroid sm8735 内核树）。
-- crDroid sm8735 内核树包含小米 MCA 充电框架源码（`drivers/power/supply/mca/`），且与手机上运行的 vendor_dlkm 充电模块为同一提交编译。
-- 小米官方 `MiCode/Xiaomi_Kernel_OpenSource` 的 `onyx-v-oss` 分支（6.6.56 / Android 15）不含小米充电代码。
+CI（`.github/workflows/build.yml`）会依次运行 `tests/host_check.sh static`、`tests/host_check.sh`、解析器测试，再用固定提交的 KernelPatch SDK 编译 aarch64 `ouc.kpm` 并打包。本地：`scripts/build.sh <SDK 路径>`。
 
-## 许可证
+## 许可证与外部来源
 
-GPL-2.0-only（见 [LICENSE](LICENSE)）。后续的内核侧代码需与 Linux 内核许可证兼容；引用的外部代码会注明来源与许可证。
+GPL-2.0-only（见 [LICENSE](LICENSE)）；脚本标注 GPL-2.0-or-later。KPM SDK 来自 SukiSU-Nova/SukiSU_KernelPatch_patch（GPL-2.0，CI 编译时拉取，不入库）。字段偏移参考 crDroid sm8735 内核树的 MCA 源码（GPL-2.0），没有复制其代码。
 
 ## 免责声明
 

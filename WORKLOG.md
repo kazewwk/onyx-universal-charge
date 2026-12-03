@@ -83,6 +83,12 @@
 | 05:34 | Codex 后台实现 `kpm/`、`module/`、WebUI、CI | 阶段 4 | 进行中 |
 | 05:35 | 写 `docs/02_baseline.md`、`docs/03_diagnosis_and_plan.md` | 阶段 2/3 报告 | 路线 B；PD 固定档、QC2 两类「错误限流」，收益均为估算 |
 | 05:39–05:45 | Claude 审核 Codex 的 `scripts/rollback.sh` / `.bat`；用真实备份空跑 L3（不加 `--execute`） | 阶段 1 回滚脚本 | 两版都通过哈希与字节数校验，缺镜像时报错；L4 文案改为 crDroid 完整包；写 `docs/01_backup_rollback.md` |
+| 05:45–06:00 | Claude 审核 Codex 阶段 4 产出；读 SukiSU `ksud kpm control` 源码 | 确认控制接口 | ksud 只打印整数返回值、`out_msg` 为空，且 `ctl0` 在 RCU 读锁内 → 状态改为整数位域返回；`ctl0` 参数缓冲区共享 → 所有 control 调用加 `flock` 串行 |
+| 05:50–06:10 | 按用户要求改策略（Claude 实现，Codex 实现部分保留） | 「温度低提到最高、升温自动降」「QC3 也提高」 | 满档 / 中档 / 原厂三档；QC3 A 类 `in_hvdcp3` 1600 → 2000（电池电流 3600 不动，2500/3000 会被 Buck 电池上限 3.6 A 卡住且超出原厂用过的值）；MiPPS 防误判三道门；VBUS 塌陷阈值 7.6 V |
+| 06:10 | `bash tests/host_check.sh static`、`bash tests/host_check.sh`、`gcc -Wall -Wextra -Werror tests/parse_test.c` | 电脑端测试 | 45/45 场景通过，解析器测试通过；WebUI 用模拟数据在浏览器预览，无控制台错误 |
+| 06:15 | `git commit` b55ee5d；`git push` | 阶段 4 入库 | 推送被拒：OAuth token 缺 `workflow` 权限，不能改 `.github/workflows/` |
+| 06:15–06:25 | `gh auth refresh -h github.com -s workflow`（设备码流程，用户在浏览器面板里授权） | 补 `workflow` 权限 | 第一次没弹窗、代码过期，重开后用户授权成功 |
+| 06:20 | 改 `docs/03`，写 `docs/04_implementation.md`、`CHANGELOG.md`，重写 README | 阶段 3 更正与阶段 4 报告 | 更正：QC3 A 类走 Buck 9 V、原厂限 1600 mA（第一版误判为「不改」）；充电宝读到的 8 V 是带载压降而非电荷泵 |
 
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 

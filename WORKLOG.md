@@ -72,6 +72,17 @@
 |---|---|---|---|
 | 05:14 | `tools/chglog.sh 5 1` 试运行 | 检查每列可读 | 32 列全部有值；**电池电流负值＝充电**（接电脑口：输入 4.96 V×0.434 A≈2.15 W，电池 3.697 V×0.397 A≈1.47 W，估算）；SOC 23%、电池 28.7 ℃、温控档 0 |
 | 05:15 | `tools/chglog_start.sh 5400 1` | 后台独立记录 90 分钟，等用户换插充电宝 | pid 27900，输出 `/data/local/tmp/ouc/chglog/20261203T131522Z/` |
+| 05:29 | `touch /data/local/tmp/ouc/chglog/STOP` | 用户决定不做充电实测，停止记录 | 记录器正常退出（`running.pid` 已删除），792 个采样，全程接电脑口，未拉回 |
+
+## 2026-12-03 阶段 3–4：诊断、设计、实现（电脑端；用户指示「按你的想法来」）
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 05:20–05:30 | 读 MCA 源码 `mca_strategy_buckchg.c` + 手机 `/proc/kallsyms`（只读，地址为 0，只看符号名和类型） | 确认 KPM 热补丁可行 | `g_buckchg_info`（b）、`strategy_buckchg_monitor_workfunc`（t）存在；`select_charg_para` 已内联；4 个目标字段只在该函数里读 |
+| 05:30 | 浅克隆 SukiSU-Nova/SukiSU_KernelPatch_patch `1c5b608` 到 `.codex-out/kp_sdk/`（不入库） | KPM SDK 头文件 | GPL-2.0 |
+| 05:34 | Codex 后台实现 `kpm/`、`module/`、WebUI、CI | 阶段 4 | 进行中 |
+| 05:35 | 写 `docs/02_baseline.md`、`docs/03_diagnosis_and_plan.md` | 阶段 2/3 报告 | 路线 B；PD 固定档、QC2 两类「错误限流」，收益均为估算 |
+| 05:39–05:45 | Claude 审核 Codex 的 `scripts/rollback.sh` / `.bat`；用真实备份空跑 L3（不加 `--execute`） | 阶段 1 回滚脚本 | 两版都通过哈希与字节数校验，缺镜像时报错；L4 文案改为 crDroid 完整包；写 `docs/01_backup_rollback.md` |
 
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 

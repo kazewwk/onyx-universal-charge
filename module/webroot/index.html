@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>OUC 充电优化</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>OUC 充电优化</h1>
+      <p id="connection" class="muted" role="status">正在读取设备状态…</p>
+    </header>
+
+    <section class="card state" aria-labelledby="state-heading">
+      <div class="state-heading">
+        <h2 id="state-heading">当前策略</h2>
+        <strong id="active" class="badge">—</strong>
+      </div>
+      <p id="reason">—</p>
+      <p id="boost" class="boost" hidden></p>
+      <p id="kernel" class="muted">内核补丁：—</p>
+    </section>
+
+    <section class="card" aria-labelledby="reading-heading">
+      <h2 id="reading-heading">实时充电</h2>
+      <dl class="readings">
+        <div><dt>VBUS</dt><dd id="vbus">—</dd></div>
+        <div><dt>IBUS</dt><dd id="ibus">—</dd></div>
+        <div><dt>输入功率（估算）</dt><dd id="power">—</dd></div>
+        <div><dt>充电器类型</dt><dd id="real-type">—</dd></div>
+        <div><dt>电池电压</dt><dd id="battery-voltage">—</dd></div>
+        <div><dt>电池电流</dt><dd id="battery-current">—</dd></div>
+        <div><dt>SOC</dt><dd id="soc">—</dd></div>
+        <div><dt>电池温度</dt><dd id="battery-temp">—</dd></div>
+        <div><dt>接口温度</dt><dd id="connector-temp">—</dd></div>
+        <div><dt>有线温控档位</dt><dd id="thermal-level">—</dd></div>
+      </dl>
+      <h3>当前生效的限制来源</h3>
+      <dl class="limits">
+        <dt>输入电流 iin_limit</dt><dd id="input-limit">—</dd>
+        <dt>电池电流 ichg_limit</dt><dd id="charge-limit">—</dd>
+      </dl>
+    </section>
+
+    <section class="card" aria-labelledby="control-heading">
+      <h2 id="control-heading">优化设置</h2>
+      <fieldset id="controls" aria-labelledby="control-heading" disabled>
+        <label class="row"><span>自动优化</span><input type="checkbox" id="mode" role="switch"></label>
+        <label class="row"><span>PD 固定档<small>满档 2000 / 3600 mA</small></span><input type="checkbox" id="pd" role="switch"></label>
+        <label class="row"><span>QC3<small>满档输入 2000 mA</small></span><input type="checkbox" id="qc3" role="switch"></label>
+        <label class="row"><span>QC2<small>满档 1600 / 3600 mA</small></span><input type="checkbox" id="qc2" role="switch"></label>
+        <label class="row"><span>设置输入电流上限</span><input type="checkbox" id="cap-enabled"></label>
+        <div class="cap">
+          <div class="row">
+            <label for="cap">输入电流上限</label>
+            <output id="cap-value" for="cap">未设置</output>
+          </div>
+          <input id="cap" type="range" min="500" max="2000" step="50" value="2000" disabled>
+          <p class="muted">只能往下调。小米快充、PPS 不受影响。</p>
+        </div>
+        <details class="rules">
+          <summary>温度怎么控制</summary>
+          <ul>
+            <li>电池 15–38 ℃ 且接口 &lt; 42 ℃：满档</li>
+            <li>电池 38–42 ℃ 或接口 42–50 ℃：中档（PD 1800 / 3300，QC3 1800，QC2 1400 / 3300 mA）</li>
+            <li>电池 ≥ 42 ℃、接口 ≥ 50 ℃、电池 &lt; 15 ℃ 或电量 ≥ 80%：回原厂</li>
+            <li>降档立即生效；温度回落后稳定 30 秒才升档</li>
+            <li>原厂温控照常生效，实际电流取两者中较低的</li>
+          </ul>
+        </details>
+        <label class="row">
+          <span>持久化（开机自动启用）</span><input type="checkbox" id="persist">
+        </label>
+        <div class="actions">
+          <button type="button" id="restore" class="danger">恢复原厂</button>
+          <button type="button" id="export">导出日志</button>
+        </div>
+      </fieldset>
+      <p id="message" class="message" role="status" hidden></p>
+    </section>
+
+    <section id="log-panel" class="card" hidden>
+      <label for="log-text">最近 200 行日志</label>
+      <textarea id="log-text" rows="8" readonly spellcheck="false"></textarea>
+      <div class="actions">
+        <a id="log-download" download="ouc.log" class="button">下载日志</a>
+        <button type="button" id="log-select">选中文本</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

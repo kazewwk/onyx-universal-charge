@@ -9,3 +9,4 @@ recon/raw/*
 # Codex task briefs / logs (local working files)
 .codex-out/
 *.tmp
+/dist/

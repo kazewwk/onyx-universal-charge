@@ -1,0 +1,54 @@
+name: Build OUC
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out OUC
+        uses: actions/checkout@v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Check out SukiSU KernelPatch SDK
+        uses: actions/checkout@v4.3.1
+        with:
+          repository: SukiSU-Nova/SukiSU_KernelPatch_patch
+          ref: 1c5b608916357ac86a94cc736e235db1fac4a29d
+          path: .kp-sdk
+          persist-credentials: false
+
+      - name: Install the arm64 compiler and Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu zip dash
+
+      - name: Host checks (policy scenarios, syntax, forbidden patterns)
+        run: |
+          bash tests/host_check.sh static
+          bash tests/host_check.sh
+
+      - name: KPM control parser test (host gcc)
+        run: |
+          gcc -std=gnu11 -Wall -Wextra -Werror -o "$RUNNER_TEMP/parse_test" tests/parse_test.c
+          "$RUNNER_TEMP/parse_test"
+
+      - name: Build and package
+        run: bash scripts/build.sh .kp-sdk
+
+      - name: Upload OUC v0.1.0
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: ouc-v0.1.0
+          if-no-files-found: error
+          path: |
+            dist/ouc.kpm
+            dist/ouc-v0.1.0.zip
+            dist/SHA256SUMS

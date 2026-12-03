@@ -27,7 +27,7 @@ int main(void)
 {
     struct ouc_request r;
 
-    EXPECT(parse("off", &r) == OUC_OFF, "off");
+    EXPECT(parse("off", &r) == OUC_OFF && r.ttl_ms == 0 && r.limits.mask == 0, "off (request cleared)");
     EXPECT(parse("status", &r) == OUC_STATUS, "status");
     EXPECT(parse("skips", &r) == OUC_SKIPS, "skips");
 

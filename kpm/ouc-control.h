@@ -110,6 +110,9 @@ static enum ouc_command_kind ouc_parse(const char *input, struct ouc_request *re
     unsigned int values[OUC_LEASE_VALUES];
     unsigned int i;
 
+    /* Every return path leaves the request defined; non-lease commands carry no limits. */
+    request->ttl_ms = 0;
+    request->limits.mask = 0;
     if (!input)
         return OUC_INVALID;
     if (ouc_equal(input, "off"))

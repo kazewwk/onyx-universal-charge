@@ -21,6 +21,11 @@
 | 01:41 | `adb push tools/recon/phase0_quick.sh` + `adb shell su -c "sh /data/local/tmp/ouc/phase0_quick.sh"` | 0.1–0.4 全量只读采集 | 107 s，633 个文件，仅 `ksud boot-info current-kmi` rc=1；拉回 `recon/raw/20261203T094104Z/`（含 MANIFEST.sha256） |
 | 01:44 | `adb push tools/recon/phase0_supp.sh` + 同上运行 | 补采：充电栈模块 modinfo + sha256、模块符号表（无地址）、已装 onyxcharge 模块完整内容、xm_power/qcom-battery/smart_charge 节点 | 157 个文件，全部 rc=0；拉回 `recon/raw/supp_20261203T094432Z/` |
 
+| 01:50 | `adb push tools/recon/phase0_supp2.sh` + 同上运行（用户拔线前最后一次） | 补采：节点 SELinux 标签、带标签进程表、init rc、HAL 列表、thermal_message、MCA 平台设备节点、I2C 充电芯片、固件镜像清单、SELinux 状态 | 31 个文件；仅 ADSP 版本串失败（手机无 `strings`）；拉回 `recon/raw/supp2_20261203T095036Z/` |
+| 01:52 | 读 `/proc/version` | 核对内核来源 | 真实版本 `6.6.142-4k-ge408f66d7356-dirty (root@kazewwk)`，clang 22.0.2，2026-11-29 编译；`uname -r` 的 `gd0881fd79058` 为 SUSFS 伪装。`CONFIG_KPM=y` |
+| 01:53 | GitHub 公开 API 查询构建者名对应账号 | 找自编译内核源码 | 候选 `kazewwk/onyx-crdroid-kernel`（17.0 分支，fork），待用户登录后核实 |
+| 01:55 | Codex 后台起草 `docs/00_recon_report.md` | 报告初稿 | 进行中 |
+
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 
 ## 约定

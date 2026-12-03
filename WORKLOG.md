@@ -43,7 +43,18 @@
 | ≈02:10 | 部分克隆 crDroid 树 `17.0` 并导出 `drivers/power/supply/mca/`（只在本地临时目录） | 读 MCA 源码，填 0.5 责任表 | 写成 `recon/mca_source_notes.md`（带文件:行号） |
 | 02:17 | Codex 交付报告草稿 `docs/00_recon_report.md`、`docs/00_charging_nodes.md` | 阶段 0 报告 | 294 条证据摘录 |
 | 02:18–02:30 | Claude 审核：294 条摘录逐字回查原文件；抽查 USB/电池读数、ICL 投票、I²C 芯片、内核配置；GitHub API `compare 17.0...power/onyx-13.1-oss` | 防止报告编造或读错 | 摘录 294/294 匹配，抽查数值全部正确；`ahead_by=3 behind_by=0`、合并基点 `d0881fd79058`。修正：死链改为本地路径说明、隐去模块分类计数与电池日期、补入内核/源码已核实结论与路线 A–E 初判、电流符号功率核算（估算） |
-| 02:22 | 编写 `tools/recon/phase0_supp3.sh`（只读）与 `tools/recon/dt_decode.pl` | 导出 MCA 设备树限值表；确认 onyxcharge 自定义接口是否存在 | 已自审（无写 sysfs/setprop/insmod 等），解码器已用合成数据自测；**待手机重连后运行** |
+| 02:22 | 编写 `tools/recon/phase0_supp3.sh`（只读）与 `tools/recon/dt_decode.pl` | 导出 MCA 设备树限值表；确认 onyxcharge 自定义接口是否存在 | 已自审（无写 sysfs/setprop/insmod 等），解码器已用合成数据自测 |
+| 02:35 | 推送报告时 Git 弹出凭据选择窗口卡住 → 结束该窗口，改用 `git -c credential.helper='!gh auth git-credential' push`（不改全局配置） | 推送 | `473b9eb..a9caabe` |
+
+## 2026-12-03 手机重连后补采
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 04:57 | 后台等待 `adb devices` 出现设备 | 用户回来接手机 | 识别到；`ro.product.device=onyx`、型号一致，`su -c id` 为 uid 0 |
+| 04:58 | `adb push tools/recon/phase0_supp3.sh` + 两端 sha256 | 确认推送内容就是审核过的版本 | 一致 |
+| 04:58 | `su -c "sh /data/local/tmp/ouc/phase0_supp3.sh"` | 只读导出设备树 + 检查 onyxcharge 接口 | 2 s，全部 rc=0；43 节点 / 633 属性；`onyx_fresh_apdo` 不存在，`onyx_manual_*` 无 |
+| 04:59 | `adb pull` + sha256 | 拉回 | 两端一致 `c66c98d3…3ac437`，存 `recon/raw/supp3_20261203T125859Z/`（不入库） |
+| 05:00–05:20 | `perl tools/recon/dt_decode.pl` + 对照 MCA 源码 | 原厂限值基准 | 写成 `docs/00_dt_limits.md`；公开表 `recon/dt_charging_props.tsv` 去掉无线节点并隐去电量计 `unseal_key` |
 
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 

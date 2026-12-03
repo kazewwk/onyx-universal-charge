@@ -12,8 +12,9 @@
 2. **充电逻辑的源码已找到且对得上**：手机上运行的小米 MCA 充电模块（vendor_dlkm，`mca_*.ko`）的 `scmversion` 是 crDroid `17.0` 分支提交 `d0881fd79058`，该提交含完整 MCA 源码。维护者自己的 3 个 MCA 提交只在 boot 源码树里，**没有进入正在运行的 vendor 模块**。
 3. **分工**：协议收发、QC 脉冲、Buck/AICL 执行在 ADSP 固件（闭源）；**选哪个档、限多少电流、电荷泵用什么倍率由内核 MCA 策略决定**并经 glink 属性下发。所以大部分「选档 / 错误限流」问题在 AP 侧可查可改。
 4. **原厂 PD 固定档只认 9 V**（`stategy_buckchg_is_pdo_9v()`）。按红线不会新增 12/15/20 V 档；阶段 2 要验证的是「有 9 V 时能否稳定用上、电流上限多少」。
-5. **已装模块 `onyxcharge` 会干扰基线**：后台在观察状态，但它的 PPS 优化参数 `onyx_fresh_apdo` 和手动控制节点 `onyx_manual_*` **在 crDroid 17.0 源码和维护者的 3 个提交里都不存在**，预计在当前内核上不起作用（补采时只读确认）。阶段 2 前是否临时禁用由维护者决定。
-6. 采集时手机接的是**电脑 USB 口**（SDP，500 mA），不是充电器；第三方充电器插拔日志、ADSP 版本串、设备树限值表尚未采到，见第 8 节。
+5. **已装模块 `onyxcharge` 会干扰基线**：后台在观察状态，但它的 PPS 优化参数 `onyx_fresh_apdo` 和手动控制节点 `onyx_manual_*` **在 crDroid 17.0 源码和维护者的 3 个提交里都不存在**；补采已在手机上只读确认：`/sys/module/mca_strategy_quickchg/parameters/onyx_fresh_apdo` 不存在，`onyx_manual_*` 节点也没有（MCA 模块唯一的模块参数是 `mca_log/charge_boot_mode`）。也就是说这两个功能在当前内核上是空接。阶段 2 前是否临时禁用由维护者决定。
+6. **原厂限值表已导出**（[docs/00_dt_limits.md](00_dt_limits.md)）。和 18 W 目标直接相关：PD 固定 9 V（无 PPS）走 Buck，输入上限 `min(in_pd=1600, PDO 电流)`，即使温控档位为 0 也只有约 **14.4 W**（估算），到不了 9 V / 2 A；温控档位 > 0 时还会更低（红线，不改）。原厂在同一 Buck 9 V 通路上对 PPS 的 FFC 加速分支允许到 2000 mA，所以 1600 是阶段 3 的「错误限流」候选，**不是结论**。QC3 走电荷泵、原厂上限 ibus 2500 mA，本身够 18 W，阶段 2 两种协议分开测。
+7. 采集时手机接的是**电脑 USB 口**（SDP，500 mA），不是充电器；第三方充电器插拔日志和 ADSP 版本串尚未采到，见第 8 节。
 
 ## 1. 设备/固件/bootloader/AVB 状态
 
@@ -135,4 +136,4 @@
 
 - 未做原厂及第三方充电器的受控插拔日志采集。用户当时需拔线且无法配合，现场无 USB-C 测试仪。已存的 dmesg、logcat 是历史缓冲区快照。[WORKLOG.md](../WORKLOG.md)、`recon/raw/20261203T094104Z/commands.log`。
 - 未取得 ADSP 版本字符串。补采返回 `rc=1`，输出仅有两个镜像标题。工作日志记录手机缺少 `strings`。`recon/raw/supp2_20261203T095036Z/commands.log`、`recon/raw/supp2_20261203T095036Z/adsp_version_strings.txt`、[WORKLOG.md](../WORKLOG.md)。
-- 未导出 MCA 相关设备树节点的全部属性（阶段 0 只采了 compatible）。原厂 ICL/FCC、阶梯表、温控表写在这些属性里，是阶段 3 判断「错误限流」的基准。已备好只读补采脚本 `tools/recon/phase0_supp3.sh`（手机端只写 `/data/local/tmp/ouc/`）和电脑端解码器 `tools/recon/dt_decode.pl`，**待手机重新连接后运行**，同时只读确认 `onyx_fresh_apdo` / `onyx_manual_*` 节点是否存在。
+- ~~未导出 MCA 设备树属性~~ → **已补采**（2026-12-03 12:58Z，`tools/recon/phase0_supp3.sh`，手机端只写 `/data/local/tmp/ouc/`，43 个节点 / 633 个属性，两端 sha256 一致）。结果见 [docs/00_dt_limits.md](00_dt_limits.md) 和 [recon/dt_charging_props.tsv](../recon/dt_charging_props.tsv)（电量计解锁密钥已隐去）。同时确认 `onyx_fresh_apdo` / `onyx_manual_*` 不存在。手机时钟比电脑快约 50 秒，对时间戳的影响可忽略。

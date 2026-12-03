@@ -1,0 +1,476 @@
+node	property	length	kind	value
+charger_partition	compatible	25	str	xiaomi,charger_partition
+charger_partition	name	18	str	charger_partition
+charger_partition	phandle	4	u32	1601
+charger_partition	status	3	str	ok
+mca_bc12_class	compatible	15	str	mca,bc12_class
+mca_bc12_class	name	15	str	mca_bc12_class
+mca_bc12_class	phandle	4	u32	1566
+mca_bc12_class	status	3	str	ok
+mca_bmd	btb_bmd_scheme	8	u32	3 1
+mca_bmd	btb_gpio	12	u32	55 15 1
+mca_bmd	compatible	8	str	mca,bmd
+mca_bmd	name	8	str	mca_bmd
+mca_bmd	phandle	4	u32	1585
+mca_bmd	pinctrl-0	4	u32	1504
+mca_bmd	pinctrl-names	8	str	default
+mca_bmd	status	3	str	ok
+mca_buckchg_jeita	compatible	18	str	mca,buckchg_jeita
+mca_buckchg_jeita	has-global-batt-para	0	empty	
+mca_buckchg_jeita	jeita_hot_termination_hyst	4	u32	0
+mca_buckchg_jeita	jeita_para	301	str	-65535 | -9 | 0 | 2 | 0 | 4520 | 362 | null | -9 | 0 | 1 | 2 | 664 | 4520 | 362 | para_n10_0 | 0 | 5 | 1 | 1 | 1387 | 4520 | 362 | para_0_5 | 5 | 10 | 1 | 1 | 2111 | 4520 | 362 | para_5_10 | 10 | 15 | 1 | 1 | 8622 | 4520 | 362 | null | 15 | 35 | 1 | 1 | 8682 | 4500 | 362 | null | 35 | 40 | 1 | 1 | 8622 | 4490 | 362 | null | 40 | 48 | 1 | 0 | 8622 | 4480 | 362 | null | 48 | 55 | 2 | 2 | 3558 | 4100 | 362 | null | 55 | 65535 | 2 | 2 | 0 | 4100 | 362 | null
+mca_buckchg_jeita	jeita_para_ffc	182	str	15 | 20 | 2 | 1 | 12250 | 4570 | 1447 | null | 20 | 35 | 1 | 2 | 15600 | 4570 | 1809 | null | 35 | 40 | 2 | 1 | 15600 | 4570 | 2677 | null | 40 | 48 | 1 | 0 | 15600 | 4570 | 3545 | null | 48 | 55 | 2 | 2 | 3618 | 4060 | 362 | null | 55 | 65535 | 2 | 2 | 0 | 4060 | 362 | null
+mca_buckchg_jeita	name	18	str	mca_buckchg_jeita
+mca_buckchg_jeita	para_0_5	20	str	4200 | 1387 | 4520 | 1085
+mca_buckchg_jeita	para_5_10	20	str	4200 | 2111 | 4520 | 1447
+mca_buckchg_jeita	para_n10_0	9	str	4520 | 664
+mca_buckchg_jeita	phandle	4	u32	1572
+mca_buckchg_jeita	status	3	str	ok
+mca_buckchg_jeita	vbat_high_hyst	4	u32	50
+mca_buckchg_jeita	vbat_low_cold_hyst	4	u32	50
+mca_buckchg_jeita	vbat_low_hyst	4	u32	50
+mca_buckchg_jeita	volt_para1	18	str	4200 | 670 | 4500 | 450
+mca_buckchg_jeita	volt_para2	18	str	4200 | 900 | 4500 | 670
+mca_buckchg_jeita	volt_para3	19	str	4200 | 1350 | 4500 | 900
+mca_buckchg_jeita_gbl_para	jeita_para	325	str	-65535 | -9 | 0 | 2 | 0 | 4530 | 572 | null | -9 | 0 | 1 | 2 | 940 | 4530 | 572 | para_n10_0 | 0 | 5 | 1 | 1 | 3115 | 4530 | 572 | null | 5 | 10 | 1 | 1 | 4385 | 4530 | 572 | null | 10 | 15 | 1 | 1 | 7560 | 4530 | 572 | null | 15 | 20 | 1 | 1 | 12640 | 4530 | 572 | null | 20 | 35 | 1 | 1 | 15600 | 4510 | 572 | null | 35 | 40 | 1 | 1 | 15600 | 4510 | 572 | null | 40 | 48 | 1 | 0 | 15540 | 4510 | 572 | null | 48 | 55 | 2 | 2 | 3115 | 4100 | 572 | null | 55 | 65535 | 2 | 2 | 0 | 4100 | 572 | null
+mca_buckchg_jeita_gbl_para	jeita_para_ffc	151	str	20 | 35 | 1 | 2 | 15600 | 4580 | 2667 | null | 35 | 40 | 2 | 1 | 15600 | 4580 | 2731 | null | 40 | 48 | 1 | 0 | 15600 | 4580 | 3239 | null | 48 | 55 | 2 | 2 | 3175 | 4060 | 572 | null | 55 | 65535 | 2 | 2 | 0 | 4060 | 572 | null
+mca_buckchg_jeita_gbl_para	name	27	str	mca_buckchg_jeita_gbl_para
+mca_buckchg_jeita_gbl_para	para_n10_0	18	str	4200 | 940 | 4530 | 926
+mca_buckchg_jeita_gbl_para	phandle	4	u32	1573
+mca_buckchg_jeita_gbl_para	volt_para1	18	str	4200 | 670 | 4500 | 450
+mca_buckchg_jeita_gbl_para	volt_para2	18	str	4200 | 900 | 4500 | 670
+mca_buckchg_jeita_gbl_para	volt_para3	19	str	4200 | 1350 | 4500 | 900
+mca_buckchg_jeita_tmp_para	jeita_para	218	str	-65535 | -10 | 0 | 2 | 0 | 4100 | 500 | null | -10 | 0 | 1 | 2 | 670 | 4500 | 230 | volt_para1 | 0 | 5 | 1 | 2 | 900 | 4100 | 230 | volt_para2 | 5 | 10 | 1 | 2 | 1350 | 4500 | 500 | volt_para3 | 10 | 48 | 2 | 2 | 4000 | 4500 | 230 | null | 48 | 60 | 2 | 2 | 2250 | 4100 | 230 | null | 60 | 65535 | 2 | 2 | 0 | 4100 | 230 | null
+mca_buckchg_jeita_tmp_para	name	27	str	mca_buckchg_jeita_tmp_para
+mca_buckchg_jeita_tmp_para	phandle	4	u32	1574
+mca_buckchg_jeita_tmp_para	volt_para1	18	str	4200 | 670 | 4500 | 450
+mca_buckchg_jeita_tmp_para	volt_para2	18	str	4200 | 900 | 4500 | 670
+mca_buckchg_jeita_tmp_para	volt_para3	19	str	4200 | 1350 | 4500 | 900
+mca_business_battery	compatible	21	str	mca,business_battery
+mca_business_battery	name	21	str	mca_business_battery
+mca_business_battery	phandle	4	u32	1592
+mca_business_battery	status	3	str	ok
+mca_business_charger	business,charger-core-test	4	u32	0
+mca_business_charger	compatible	21	str	mca,business_charger
+mca_business_charger	name	21	str	mca_business_charger
+mca_business_charger	phandle	4	u32	1593
+mca_business_charger	status	3	str	ok
+mca_business_charger	support-wls	4	u32	0
+mca_business_misc	compatible	18	str	mca,business-misc
+mca_business_misc	name	18	str	mca_business_misc
+mca_business_misc	phandle	4	u32	1591
+mca_business_misc	status	9	str	disabled
+mca_charge_interface	compatible	21	str	mca,charge_interface
+mca_charge_interface	name	21	str	mca_charge_interface
+mca_charge_interface	phandle	4	u32	1597
+mca_charge_interface	status	3	str	ok
+mca_charger_thermal	compatible	20	str	mca_charger_thermal
+mca_charger_thermal	name	20	str	mca_charger_thermal
+mca_charger_thermal	phandle	4	u32	1598
+mca_charger_thermal	status	3	str	ok
+mca_charger_thermal	support_wireless	4	u32	0
+mca_charger_thermal	wired_thermal	600	u32	1900 1500 1900 3000 13500 13500 13500 13500 13500 13500 1900 1500 1900 3000 11000 11000 11000 11000 11000 11000 1900 1500 1900 3000 9000 9000 9000 9000 9000 9000 1900 1500 1900 3000 8000 8000 8000 8000 8000 8000 1900 1500 1900 3000 7000 7000 7000 7000 7000 7000 1900 1400 1900 2800 6000 6000 6000 6000 6000 6000 1900 1300 1900 2600 5000 5000 5000 5000 5000 5000 1900 1150 1900 2310 4000 4000 4000 4000 4000 4000 1700 1100 1700 2200 3500 3500 3500 3500 3500 3500 1600 1000 1600 2000 3000 3000 3000 3000 3000 3000 1400 900 1400 1800 2500 2500 2500 2500 2500 2500 1200 850 1200 1600 2000 2000 2000 2000 2000 2000 1100 750 1100 1500 1500 1500 1500 1500 1500 1500 1100 650 1100 1300 1000 1000 1000 1000 1000 1000 1000 500 1000 1000 500 500 500 500 500 500
+mca_charger_thermal	wireless_phone_level	4	u32	12
+mca_ibat_ocp_mon	compatible	21	str	mca,ibat_ocp_monitor
+mca_ibat_ocp_mon	fg_type	4	u32	1
+mca_ibat_ocp_mon	name	17	str	mca_ibat_ocp_mon
+mca_ibat_ocp_mon	ocp_threshold	8	u32	9280000 3540000
+mca_ibat_ocp_mon	phandle	4	u32	1603
+mca_ibat_ocp_mon	status	9	str	disabled
+mca_parallel_cyclecount_para	name	29	str	mca_parallel_cyclecount_para
+mca_parallel_cyclecount_para	phandle	4	u32	1564
+mca_path_control	compatible	17	str	mca,path_control
+mca_path_control	control_scheme	61	str	0 | 2 | ovpgate,cp_chip_role | 1 | 2 | null | 2 | 0 | null | 3 | 0 | null | 4 | 0 | null
+mca_path_control	default_ctrl	12	str	0 | 0 | 3 | 0 | 2 | 0
+mca_path_control	default_path	21	str	0 | 2 | 1 | 0 | default_ctrl
+mca_path_control	name	17	str	mca_path_control
+mca_path_control	otgin_ctrl	12	str	0 | 0 | 3 | 1 | 2 | 1
+mca_path_control	otgin_path	19	str	0 | 2 | 1 | 0 | otgin_ctrl
+mca_path_control	ovpgate,cp_chip_role	4	u32	0
+mca_path_control	path_condition	171	str	0 | default_path | 1 | usbin_path | 2 | wlsin_path | 4 | wlsrev_path | 8 | otgin_path | 5 | wlsrev_usbin_path | 10 | wlsin_otgin_path | 12 | wlsrev_otgin_path | 18 | wlsin_vdd_path | 26 | wlsin_vdd_otgin_path
+mca_path_control	phandle	4	u32	1586
+mca_path_control	status	3	str	ok
+mca_path_control	usbin_ctrl	12	str	0 | 1 | 3 | 0 | 2 | 0
+mca_path_control	usbin_path	19	str	0 | 2 | 1 | 0 | usbin_ctrl
+mca_path_control	wlsin_ctrl	12	str	0 | 0 | 3 | 0 | 2 | 0
+mca_path_control	wlsin_otgin_ctrl	12	str	0 | 0 | 3 | 1 | 2 | 1
+mca_path_control	wlsin_otgin_path	25	str	0 | 2 | 1 | 0 | wlsin_otgin_ctrl
+mca_path_control	wlsin_path	19	str	0 | 2 | 1 | 0 | wlsin_ctrl
+mca_path_control	wlsin_vdd_ctrl	12	str	0 | 0 | 3 | 1 | 2 | 0
+mca_path_control	wlsin_vdd_otgin_ctrl	12	str	0 | 0 | 3 | 1 | 2 | 1
+mca_path_control	wlsin_vdd_otgin_path	29	str	0 | 2 | 1 | 0 | wlsin_vdd_otgin_ctrl
+mca_path_control	wlsin_vdd_path	23	str	0 | 2 | 1 | 0 | wlsin_vdd_ctrl
+mca_path_control	wlsrev_ctrl	12	str	0 | 0 | 3 | 0 | 2 | 0
+mca_path_control	wlsrev_otgin_ctrl	12	str	0 | 0 | 3 | 1 | 2 | 1
+mca_path_control	wlsrev_otgin_path	26	str	0 | 2 | 1 | 0 | wlsrev_otgin_ctrl
+mca_path_control	wlsrev_path	20	str	0 | 2 | 1 | 0 | wlsrev_ctrl
+mca_path_control	wlsrev_usbin_ctrl	12	str	0 | 1 | 3 | 0 | 2 | 0
+mca_path_control	wlsrev_usbin_path	26	str	0 | 2 | 1 | 0 | wlsrev_usbin_ctrl
+mca_platform_cp	compatible	16	str	mca,platform_cp
+mca_platform_cp	cp-dir-list	10	str	cp_master
+mca_platform_cp	cp-num	4	u32	1
+mca_platform_cp	name	16	str	mca_platform_cp
+mca_platform_cp	phandle	4	u32	1594
+mca_platform_cp	status	3	str	ok
+mca_platform_loadsw	compatible	20	str	mca,platform_loadsw
+mca_platform_loadsw	loadsw-dir-list	14	str	loadsw_master
+mca_platform_loadsw	loadsw-num	4	u32	1
+mca_platform_loadsw	name	20	str	mca_platform_loadsw
+mca_platform_loadsw	phandle	4	u32	1595
+mca_platform_loadsw	status	9	str	disabled
+mca_protocol_core	compatible	18	str	mca,protocol_core
+mca_protocol_core	name	18	str	mca_protocol_core
+mca_protocol_core	phandle	4	u32	1568
+mca_protocol_core	status	3	str	ok
+mca_protocol_pd_class	compatible	16	str	mca,protocol_pd
+mca_protocol_pd_class	max_power	4	u32	90
+mca_protocol_pd_class	name	22	str	mca_protocol_pd_class
+mca_protocol_pd_class	phandle	4	u32	1569
+mca_protocol_pd_class	status	3	str	ok
+mca_protocol_pd_class	support_mode	4	u32	4
+mca_protocol_qc_class	compatible	16	str	mca,protocol_qc
+mca_protocol_qc_class	name	22	str	mca_protocol_qc_class
+mca_protocol_qc_class	phandle	4	u32	1571
+mca_protocol_qc_class	status	3	str	ok
+mca_qcom_pd_protocol	compatible	21	str	mca,adsp_pd_protocol
+mca_qcom_pd_protocol	name	21	str	mca_qcom_pd_protocol
+mca_qcom_pd_protocol	phandle	4	u32	1570
+mca_qcom_pd_protocol	status	3	str	ok
+mca_qcom_subpmic_proxy	cid_gpio_int	4	u32	1796
+mca_qcom_subpmic_proxy	compatible	17	str	mca,qcom_subpmic
+mca_qcom_subpmic_proxy	mi,support-cid	4	u32	1
+mca_qcom_subpmic_proxy	name	23	str	mca_qcom_subpmic_proxy
+mca_qcom_subpmic_proxy	otg_boost_src	4	u32	0
+mca_qcom_subpmic_proxy	phandle	4	u32	1567
+mca_qcom_subpmic_proxy	qcom,shutdown-voltage	4	u32	3350
+mca_qcom_subpmic_proxy	status	3	str	ok
+mca_qcom_sysfs	compatible	15	str	mca,qcom_sysfs
+mca_qcom_sysfs	name	15	str	mca_qcom_sysfs
+mca_qcom_sysfs	phandle	4	u32	1590
+mca_qcom_sysfs	status	3	str	ok
+mca_quick_charge_batt_para_gbl	batt_para	17	str	0 | lwn | temp_para1
+mca_quick_charge_batt_para_gbl	ffc_para_20_35	65	str	4120 | 15600 | 12400 | 4300 | 12400 | 11430 | 4500 | 11430 | 9525 | 4580 | 9525 | 2667
+mca_quick_charge_batt_para_gbl	ffc_para_35_40	65	str	4120 | 15600 | 12400 | 4300 | 12400 | 11430 | 4500 | 11430 | 9525 | 4580 | 9525 | 2731
+mca_quick_charge_batt_para_gbl	ffc_para_40_48	65	str	4120 | 15600 | 12400 | 4300 | 12400 | 11430 | 4500 | 11430 | 9525 | 4580 | 9525 | 3239
+mca_quick_charge_batt_para_gbl	ffc_stage_20_35	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_quick_charge_batt_para_gbl	ffc_stage_35_40	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_quick_charge_batt_para_gbl	ffc_stage_40_48	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_quick_charge_batt_para_gbl	name	31	str	mca_quick_charge_batt_para_gbl
+mca_quick_charge_batt_para_gbl	normal_para_0_5	14	str	4530 | 3175 | 572
+mca_quick_charge_batt_para_gbl	normal_para_10_15	14	str	4530 | 7620 | 572
+mca_quick_charge_batt_para_gbl	normal_para_15_20	30	str	4150 | 12700 | 9525 | 4530 | 9525 | 572
+mca_quick_charge_batt_para_gbl	normal_para_20_35	30	str	4120 | 15600 | 9525 | 4510 | 9525 | 572
+mca_quick_charge_batt_para_gbl	normal_para_35_40	30	str	4120 | 15600 | 9525 | 4510 | 9525 | 572
+mca_quick_charge_batt_para_gbl	normal_para_40_48	30	str	4120 | 15600 | 9525 | 4510 | 9525 | 572
+mca_quick_charge_batt_para_gbl	normal_para_5_10	14	str	4530 | 4445 | 572
+mca_quick_charge_batt_para_gbl	phandle	4	u32	1577
+mca_quick_charge_batt_para_gbl	stage_para1	24	u32	0 0 0 0 0 0
+mca_quick_charge_batt_para_gbl	temp_para1	557	str	-65535 | 0 | 0 | 0 | 0 | 4100 | 4100 | null | null | null | null | 0 | 5 | 0 | 1 | 3175 | 4530 | 4530 | normal_para_0_5 | null | null | null | 5 | 10 | 1 | 1 | 4445 | 4530 | 4530 | normal_para_5_10 | null | null | null | 10 | 15 | 1 | 1 | 7620 | 4530 | 4530 | normal_para_10_15 | null | null | null | 15 | 20 | 1 | 1 | 12700 | 4530 | 4530 | normal_para_15_20 | null | null | null | 20 | 35 | 0 | 0 | 15600 | 4510 | 4580 | normal_para_20_35 | ffc_para_20_35 | null | ffc_stage_20_35 | 35 | 40 | 0 | 0 | 15600 | 4510 | 4580 | normal_para_35_40 | ffc_para_35_40 | null | ffc_stage_35_40 | 40 | 48 | 2 | 2 | 15600 | 4510 | 4580 | normal_para_40_48 | ffc_para_40_48 | null | ffc_stage_40_48 | 48 | 65535 | 0 | 0 | 0 | 4100 | 4100 | null | null | null | null
+mca_quick_charge_batt_para_gbl	volt_para1	48	str	4100 | 12000 | 10000 | 4300 | 10000 | 6000 | 4400 | 6000 | 1200
+mca_strategy_buckchg_class	allow_start_ffc_batt_soc_thr	4	u32	95
+mca_strategy_buckchg_class	bat_temp_fv_comp_cold_th	4	u32	0
+mca_strategy_buckchg_class	bat_temp_fv_comp_hot_th	4	u32	48
+mca_strategy_buckchg_class	chg_batt_auth_failed	4	u32	2000
+mca_strategy_buckchg_class	chg_cdp	4	u32	900
+mca_strategy_buckchg_class	chg_dcp	4	u32	2000
+mca_strategy_buckchg_class	chg_float	4	u32	1000
+mca_strategy_buckchg_class	chg_hvdcp	4	u32	2600
+mca_strategy_buckchg_class	chg_hvdcp3	4	u32	3600
+mca_strategy_buckchg_class	chg_hvdcp3p5	4	u32	3600
+mca_strategy_buckchg_class	chg_pd	4	u32	3000
+mca_strategy_buckchg_class	chg_sdp	4	u32	500
+mca_strategy_buckchg_class	compatible	21	str	mca,strategy_buckchg
+mca_strategy_buckchg_class	ffc_temp_high	4	u32	48
+mca_strategy_buckchg_class	ffc_temp_low	4	u32	15
+mca_strategy_buckchg_class	in_cdp	4	u32	900
+mca_strategy_buckchg_class	in_dcp	4	u32	1500
+mca_strategy_buckchg_class	in_float	4	u32	1000
+mca_strategy_buckchg_class	in_hvdcp	4	u32	1200
+mca_strategy_buckchg_class	in_hvdcp3	4	u32	1600
+mca_strategy_buckchg_class	in_hvdcp3p5	4	u32	1600
+mca_strategy_buckchg_class	in_pd	4	u32	1600
+mca_strategy_buckchg_class	in_sdp	4	u32	500
+mca_strategy_buckchg_class	name	27	str	mca_strategy_buckchg_class
+mca_strategy_buckchg_class	phandle	4	u32	1575
+mca_strategy_buckchg_class	pmic_fv_compensation	4	u32	10
+mca_strategy_buckchg_class	pmic_fv_compensation_cold	4	u32	10
+mca_strategy_buckchg_class	pmic_fv_compensation_hot	4	u32	40
+mca_strategy_buckchg_class	pmic_iterm_compensation	4	u32	30
+mca_strategy_buckchg_class	pmic_wls_fv_compensation	4	u32	0
+mca_strategy_buckchg_class	rev_req_vadp	8	u32	9000 9000
+mca_strategy_buckchg_class	rev_vadp_valid_h	8	u32	9200 9200
+mca_strategy_buckchg_class	rev_vadp_valid_l	8	u32	8400 8400
+mca_strategy_buckchg_class	status	3	str	ok
+mca_strategy_buckchg_class	support_diff_temp_comp	0	empty	
+mca_strategy_buckchg_class	support_multi_buck	4	u32	0
+mca_strategy_buckchg_class	support_revchg_screenon	0	empty	
+mca_strategy_buckchg_class	support_reverse_quick_charge	0	empty	
+mca_strategy_buckchg_class	sw_cv_fcc_step	4	u32	50
+mca_strategy_buckchg_class	sw_cv_fv_step	4	u32	5
+mca_strategy_buckchg_class	terminated_by_cp	4	u32	1
+mca_strategy_buckchg_class	vusb_ovp_location	4	u32	1
+mca_strategy_pd_auth	compatible	21	str	mca,strategy_pd_auth
+mca_strategy_pd_auth	name	21	str	mca_strategy_pd_auth
+mca_strategy_pd_auth	phandle	4	u32	1578
+mca_strategy_pd_auth	status	3	str	ok
+mca_strategy_quick_charge	adp_temp_max	4	u32	125
+mca_strategy_quick_charge	again_multi_ibus_th	12	u32	3500 3000 1000
+mca_strategy_quick_charge	batt_para	34	str	0 | atl | temp_para1 | 0 | lwn | temp_para2
+mca_strategy_quick_charge	batt_type	4	u32	0
+mca_strategy_quick_charge	buck_icl_fcc_curr	8	u32	0 0
+mca_strategy_quick_charge	compatible	18	str	mca,quick_charger
+mca_strategy_quick_charge	cp-mode-switch-threshold	24	u32	0 3000 2000 5000 2500 16000
+mca_strategy_quick_charge	cp_switch_pmic_th	4	u32	1500
+mca_strategy_quick_charge	cp_type	4	u32	0
+mca_strategy_quick_charge	curr_monitor_time_s	4	u32	90
+mca_strategy_quick_charge	curr_terminate_ratio	4	u32	115
+mca_strategy_quick_charge	die_temp_max	4	u32	125
+mca_strategy_quick_charge	div_delta_ibat	12	u32	200 200 200
+mca_strategy_quick_charge	div_delta_volt	12	u32	300 300 600
+mca_strategy_quick_charge	div_max_curr	12	u32	5000 12000 15600
+mca_strategy_quick_charge	div_single_curr	12	u32	4500 11000 15600
+mca_strategy_quick_charge	en_buck_parallel_chg	4	u32	0
+mca_strategy_quick_charge	ffc_para1_15_20	48	str	4246 | 12250 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 1447
+mca_strategy_quick_charge	ffc_para1_20_35	65	str	4176 | 15600 | 12400 | 4276 | 12400 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 1809
+mca_strategy_quick_charge	ffc_para1_35_40	65	str	4176 | 15600 | 12400 | 4276 | 12400 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 2677
+mca_strategy_quick_charge	ffc_para1_40_48	65	str	4176 | 15600 | 12400 | 4276 | 12400 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 3545
+mca_strategy_quick_charge	ffc_para2_15_20	48	str	4246 | 12250 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 1592
+mca_strategy_quick_charge	ffc_para2_20_35	65	str	4126 | 15600 | 12400 | 4276 | 12400 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 2026
+mca_strategy_quick_charge	ffc_para2_35_40	65	str	4126 | 15600 | 12400 | 4276 | 12400 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 2894
+mca_strategy_quick_charge	ffc_para2_40_48	65	str	4126 | 15600 | 12400 | 4276 | 12400 | 10853 | 4496 | 10853 | 8682 | 4565 | 8682 | 3835
+mca_strategy_quick_charge	ffc_stage1_15_20	32	u32	0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage1_20_35	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage1_35_40	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage1_40_48	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage2_15_20	32	u32	0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage2_20_35	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage2_35_40	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	ffc_stage2_40_48	40	u32	0 1 0 0 0 0 0 0 0 0
+mca_strategy_quick_charge	fv_hys_delta_mv	4	u32	6
+mca_strategy_quick_charge	has-global-batt-para	0	empty	
+mca_strategy_quick_charge	ibus_compensation	12	u32	600 300 200
+mca_strategy_quick_charge	ibus_dec_hysteresis	12	u32	200 200 100
+mca_strategy_quick_charge	ibus_inc_hysteresis	12	u32	200 200 100
+mca_strategy_quick_charge	max_power	4	u32	90000
+mca_strategy_quick_charge	max_vbat	4	u32	4570
+mca_strategy_quick_charge	max_vbat_threshold	4	u32	4500
+mca_strategy_quick_charge	min_vbat	4	u32	3000
+mca_strategy_quick_charge	mult_to_single_count	4	u32	0
+mca_strategy_quick_charge	multi_ibus_th	12	u32	2000 1500 600
+mca_strategy_quick_charge	name	26	str	mca_strategy_quick_charge
+mca_strategy_quick_charge	normal_para1_10_15	29	str	4200 | 8682 | 7235 | 4520 | 7235 | 362
+mca_strategy_quick_charge	normal_para1_15_20	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para1_20_35	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para1_35_40	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para1_40_48	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para2_10_15	29	str	4200 | 8682 | 7235 | 4520 | 7235 | 362
+mca_strategy_quick_charge	normal_para2_15_20	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para2_20_35	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para2_35_40	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	normal_para2_40_48	14	str	4500 | 8682 | 362
+mca_strategy_quick_charge	open_path_th	12	u32	800 600 400
+mca_strategy_quick_charge	phandle	4	u32	1576
+mca_strategy_quick_charge	pmic-chg-need-fixed-volt	0	empty	
+mca_strategy_quick_charge	pps_taper_fcc_thr	4	u32	2400
+mca_strategy_quick_charge	pps_taper_vol_hys	4	u32	4
+mca_strategy_quick_charge	qc3_ibat_max_limit	4	u32	5000
+mca_strategy_quick_charge	qc3_max_ibus_limit	4	u32	2500
+mca_strategy_quick_charge	qc3_max_vbus_limit	4	u32	9500
+mca_strategy_quick_charge	qc3_taper_vol_hys	4	u32	30
+mca_strategy_quick_charge	qc3p5_ibat_max_limit	4	u32	4400
+mca_strategy_quick_charge	qc3p5_max_ibus_limit	4	u32	2200
+mca_strategy_quick_charge	qc3p5_max_vbus_limit	4	u32	10000
+mca_strategy_quick_charge	qc3p5_taper_vol_hys	4	u32	30
+mca_strategy_quick_charge	qc_normal_charge_fv	4	u32	4500
+mca_strategy_quick_charge	qc_taper_fcc_thr	4	u32	3250
+mca_strategy_quick_charge	qc_taper_soc_thr	4	u32	89
+mca_strategy_quick_charge	quick_chg_fv_hys	4	u32	1
+mca_strategy_quick_charge	recharge_vbat	4	u32	4350
+mca_strategy_quick_charge	stage_para1	24	u32	0 0 0 0 0 0
+mca_strategy_quick_charge	status	3	str	ok
+mca_strategy_quick_charge	support-cp-mode-switch	0	empty	
+mca_strategy_quick_charge	support_cancel_compensation	0	empty	
+mca_strategy_quick_charge	support_cp_vfc	4	u32	0
+mca_strategy_quick_charge	support_curr_monitor	4	u32	1
+mca_strategy_quick_charge	support_ichg_cutoff_priority	4	u32	1
+mca_strategy_quick_charge	support_mode	4	u32	7
+mca_strategy_quick_charge	temp_para1	482	str	-65535 | 10 | 0 | 0 | 0 | 4100 | 4100 | null | null | null | null | 10 | 15 | 0 | 0 | 8682 | 4520 | 4520 | normal_para1_10_15 | null | null | null | 15 | 20 | 0 | 0 | 12250 | 4500 | 4570 | normal_para1_15_20 | ffc_para1_15_20 | null | ffc_stage1_15_20 | 20 | 35 | 0 | 0 | 15600 | 4500 | 4570 | normal_para1_20_35 | ffc_para1_20_35 | null | ffc_stage1_20_35 | 35 | 40 | 0 | 0 | 15600 | 4500 | 4570 | normal_para1_35_40 | ffc_para1_35_40 | null | ffc_stage1_35_40 | 40 | 48 | 2 | 2 | 15600 | 4500 | 4570 | normal_para1_40_48 | ffc_para1_40_48 | null | ffc_stage1_40_48 | 48 | 65535 | 0 | 0 | 0 | 4100 | 4100 | null | null | null | null
+mca_strategy_quick_charge	temp_para2	482	str	-65535 | 10 | 0 | 0 | 0 | 4100 | 4100 | null | null | null | null | 10 | 15 | 0 | 0 | 8682 | 4520 | 4520 | normal_para2_10_15 | null | null | null | 15 | 20 | 0 | 0 | 12250 | 4500 | 4570 | normal_para2_15_20 | ffc_para2_15_20 | null | ffc_stage2_15_20 | 20 | 35 | 0 | 0 | 15600 | 4500 | 4570 | normal_para2_20_35 | ffc_para2_20_35 | null | ffc_stage2_20_35 | 35 | 40 | 0 | 0 | 15600 | 4500 | 4570 | normal_para2_35_40 | ffc_para2_35_40 | null | ffc_stage2_35_40 | 40 | 48 | 2 | 2 | 15600 | 4500 | 4570 | normal_para2_40_48 | ffc_para2_40_48 | null | ffc_stage2_40_48 | 48 | 65535 | 0 | 0 | 0 | 4100 | 4100 | null | null | null | null
+mca_strategy_quick_charge	vfc_iout_fsw_map	15	str	6000 | 720 | 0 | 300
+mca_strategy_quick_charge	volt_para1	48	str	4100 | 12000 | 10000 | 4300 | 10000 | 6000 | 4400 | 6000 | 1200
+mca_strategy_quick_charge	vstep_para	64	str	1 | 2000 | 2 | 2 | 2000 | 4 | 4 | 8000 | 20 | 4 | 4000 | 15 | 4 | 1500 | 5 | 4 | 1000 | 2 | 4 | 600 | 2
+mca_vbat_ovp_mon	compatible	21	str	mca,vbat_ovp_monitor
+mca_vbat_ovp_mon	fg_type	4	u32	0
+mca_vbat_ovp_mon	name	17	str	mca_vbat_ovp_mon
+mca_vbat_ovp_mon	phandle	4	u32	1602
+mca_vbat_ovp_mon	status	3	str	ok
+mca_vbat_ovp_mon	support_global_fv	0	empty	
+mca_vbat_ovp_mon	vbat_ovp_recharge_delta	4	u32	50
+mca_vbat_ovp_mon	vbat_ovp_threshold_ffc	4	u32	4570
+mca_vbat_ovp_mon	vbat_ovp_threshold_ffc_gl	4	u32	4470
+mca_vbat_ovp_mon	vbat_ovp_threshold_hys	4	u32	15
+mca_vbat_ovp_mon	vbat_ovp_threshold_normal	4	u32	4520
+mca_vbat_ovp_mon	vbat_ovp_threshold_normal_gl	4	u32	4420
+qcom,pmic_glink	compatible	20	str	qcom,qti-pmic-glink
+qcom,pmic_glink	depends-on-supply	4	u32	91
+qcom,pmic_glink	name	16	str	qcom,pmic_glink
+qcom,pmic_glink	qcom,pmic-glink-channel	19	str	PMIC_RTR_ADSP_APPS
+qcom,pmic_glink	qcom,protection-domain	32	str	tms/servreg | msm/adsp/charger_pd
+qcom,pmic_glink	qcom,subsys-name	6	str	lpass
+qcom,pmic_glink/mca,adsp_glink	compatible	15	str	mca,adsp_glink
+qcom,pmic_glink/mca,adsp_glink	name	15	str	mca,adsp_glink
+qcom,pmic_glink/mca,adsp_glink	phandle	4	u32	1063
+qcom,pmic_glink/mca,adsp_glink	status	3	str	ok
+qcom,pmic_glink/qcom,altmode	#altmode-cells	4	u32	1
+qcom,pmic_glink/qcom,altmode	compatible	19	str	qcom,altmode-glink
+qcom,pmic_glink/qcom,altmode	name	13	str	qcom,altmode
+qcom,pmic_glink/qcom,altmode	phandle	4	u32	1065
+qcom,pmic_glink/qcom,battery_charger	#cooling-cells	4	u32	2
+qcom,pmic_glink/qcom,battery_charger	compatible	21	str	qcom,battery-charger
+qcom,pmic_glink/qcom,battery_charger	name	21	str	qcom,battery_charger
+qcom,pmic_glink/qcom,battery_charger	phandle	4	u32	1062
+qcom,pmic_glink/qcom,battery_charger	qcom,thermal-mitigation-step	4	u32	500000
+qcom,pmic_glink/qcom,battery_charger	status	9	str	disabled
+qcom,pmic_glink/qcom,ucsi	compatible	16	str	qcom,ucsi-glink
+qcom,pmic_glink/qcom,ucsi	name	10	str	qcom,ucsi
+qcom,pmic_glink/qcom,ucsi	phandle	4	u32	1064
+qcom,pmic_glink/qcom,ucsi/connector	name	10	str	connector
+qcom,pmic_glink/qcom,ucsi/connector/port	name	5	str	port
+qcom,pmic_glink/qcom,ucsi/connector/port/endpoint	name	9	str	endpoint
+qcom,pmic_glink/qcom,ucsi/connector/port/endpoint	phandle	4	u32	612
+qcom,pmic_glink/qcom,ucsi/connector/port/endpoint	remote-endpoint	4	u32	260
+qcom,pmic_glink_log	compatible	20	str	qcom,qti-pmic-glink
+qcom,pmic_glink_log	name	20	str	qcom,pmic_glink_log
+qcom,pmic_glink_log	qcom,pmic-glink-channel	20	str	PMIC_LOGS_ADSP_APPS
+qcom,pmic_glink_log/qcom,battery_debug	compatible	19	str	qcom,battery-debug
+qcom,pmic_glink_log/qcom,battery_debug	name	19	str	qcom,battery_debug
+qcom,pmic_glink_log/qcom,charger_ulog_glink	compatible	24	str	qcom,charger-ulog-glink
+qcom,pmic_glink_log/qcom,charger_ulog_glink	name	24	str	qcom,charger_ulog_glink
+qcom,pmic_glink_log/qcom,glink-adc	#address-cells	4	u32	1
+qcom,pmic_glink_log/qcom,glink-adc	#io-channel-cells	4	u32	1
+qcom,pmic_glink_log/qcom,glink-adc	#size-cells	4	u32	0
+qcom,pmic_glink_log/qcom,glink-adc	compatible	15	str	qcom,glink-adc
+qcom,pmic_glink_log/qcom,glink-adc	name	15	str	qcom,glink-adc
+qcom,pmic_glink_log/qcom,glink-adc	phandle	4	u32	1067
+qcom,pmic_glink_log/qcom,glink-adc	status	3	str	ok
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_die_temp	label	19	str	smb1393_1_die_temp
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_die_temp	name	19	str	smb1398_1_die_temp
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_die_temp	reg	4	u32	17183747
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_ichg	label	15	str	smb1393_1_ichg
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_ichg	name	15	str	smb1398_1_ichg
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_ichg	reg	4	u32	17183746
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_iin	label	14	str	smb1393_1_iin
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_iin	name	14	str	smb1398_1_iin
+qcom,pmic_glink_log/qcom,glink-adc/smb1398_1_iin	reg	4	u32	17183745
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_die_temp	label	19	str	smb1500_1_die_temp
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_die_temp	name	19	str	smb1500_1_die_temp
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_die_temp	reg	4	u32	17197315
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_ichg	label	15	str	smb1500_1_ichg
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_ichg	name	15	str	smb1500_1_ichg
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_ichg	reg	4	u32	17197314
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_iin	label	14	str	smb1500_1_iin
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_iin	name	14	str	smb1500_1_iin
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_1_iin	reg	4	u32	17197313
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_die_temp	label	19	str	smb1500_2_die_temp
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_die_temp	name	19	str	smb1500_2_die_temp
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_die_temp	reg	4	u32	17197059
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_ichg	label	15	str	smb1500_2_ichg
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_ichg	name	15	str	smb1500_2_ichg
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_ichg	reg	4	u32	17197058
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_iin	label	14	str	smb1500_2_iin
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_iin	name	14	str	smb1500_2_iin
+qcom,pmic_glink_log/qcom,glink-adc/smb1500_2_iin	reg	4	u32	17197057
+qcom,pmic_glink_log/qcom,pmic_glink_debug	#address-cells	4	u32	1
+qcom,pmic_glink_log/qcom,pmic_glink_debug	#size-cells	4	u32	0
+qcom,pmic_glink_log/qcom,pmic_glink_debug	compatible	22	str	qcom,pmic-glink-debug
+qcom,pmic_glink_log/qcom,pmic_glink_debug	depends-on-supply	4	u32	280
+qcom,pmic_glink_log/qcom,pmic_glink_debug	name	22	str	qcom,pmic_glink_debug
+qcom,pmic_glink_log/qcom,pmic_glink_debug	phandle	4	u32	1066
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106	#address-cells	4	u32	1
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106	#size-cells	4	u32	0
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106	name	4	str	i2c
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106	phandle	4	u32	1550
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106	qcom,bus-type	4	str	i2c
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106	reg	4	u32	262
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1398@34	compatible	14	str	qcom,i2c-pmic
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1398@34	name	13	str	qcom,smb1398
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1398@34	phandle	4	u32	1551
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1398@34	qcom,can-sleep	0	empty	
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1398@34	reg	4	u32	52
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1398@34	status	9	str	disabled
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@68	compatible	14	str	qcom,i2c-pmic
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@68	name	13	str	qcom,smb1500
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@68	qcom,can-sleep	0	empty	
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@68	reg	4	u32	104
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@69	compatible	14	str	qcom,i2c-pmic
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@69	name	13	str	qcom,smb1500
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@69	qcom,can-sleep	0	empty	
+qcom,pmic_glink_log/qcom,pmic_glink_debug/i2c@106/qcom,smb1500@69	reg	4	u32	105
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0	#address-cells	4	u32	2
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0	#size-cells	4	u32	0
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0	name	5	str	spmi
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0	phandle	4	u32	1549
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0	reg	4	u32	0
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0/qcom,pm7550ba-debug@7	compatible	15	str	qcom,spmi-pmic
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0/qcom,pm7550ba-debug@7	name	20	str	qcom,pm7550ba-debug
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0/qcom,pm7550ba-debug@7	qcom,can-sleep	0	empty	
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@0/qcom,pm7550ba-debug@7	reg	8	u32	7 0
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200	#address-cells	4	u32	2
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200	#size-cells	4	u32	0
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200	name	5	str	spmi
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200	phandle	4	u32	1552
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200	qcom,bus-type	5	str	spmi
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200	reg	4	u32	512
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200/qcom,smb1510@d	compatible	15	str	qcom,spmi-pmic
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200/qcom,smb1510@d	name	13	str	qcom,smb1510
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200/qcom,smb1510@d	phandle	4	u32	1553
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200/qcom,smb1510@d	qcom,can-sleep	0	empty	
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200/qcom,smb1510@d	reg	8	u32	13 0
+qcom,pmic_glink_log/qcom,pmic_glink_debug/spmi@200/qcom,smb1510@d	status	9	str	disabled
+qcom,qupv3_1_geni_se@ac0000/i2c@a94000/fsa4480@42	compatible	17	str	qcom,fsa4480-i2c
+qcom,qupv3_1_geni_se@ac0000/i2c@a94000/fsa4480@42	name	8	str	fsa4480
+qcom,qupv3_1_geni_se@ac0000/i2c@a94000/fsa4480@42	phandle	4	u32	1650
+qcom,qupv3_1_geni_se@ac0000/i2c@a94000/fsa4480@42	reg	4	u32	66
+qcom,qupv3_1_geni_se@ac0000/i2c@a94000/fsa4480@42	status	3	str	ok
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	bq,charge-full-design	4	u32	7550
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	compatible	19	str	ti,bq27z561_master
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	cycle_step	4	u32	50
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	cycle_th	4	u32	400
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	ic_role	4	u32	0
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	name	19	str	bq27z561_standlone
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	reg	4	u32	85
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	resistance-id	4	u32	100000
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	soh_th	4	u32	92
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	status	3	str	ok
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/bq27z561_standlone@55	unseal_key	4	u32	<redacted: gauge unseal key>
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/hl7603@77	compatible	7	str	hl7603
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/hl7603@77	name	7	str	hl7603
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/hl7603@77	reg	4	u32	119
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/hl7603@77	vout_threshold	4	u32	3400
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	bat-ovp-alarm-threshold	4	u32	4650
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	bat-ovp-threshold	4	u32	4750
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	bus-ocp-threshold	12	u32	5000 5850 5000
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	bus-ovp-threshold	12	u32	21000 11000 6000
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	compatible	7	str	sc8581
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	cp-int	12	u32	55 190 0
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	cp-nlpm-gpio	12	u32	55 126 0
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	ic_role	4	u32	0
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	name	14	str	sc8581_master
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	out-ovp-threshold	4	u32	5000
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	pinctrl-0	8	u32	1505 1506
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	pinctrl-names	8	str	default
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	pmid2-ovp-threshold	4	u32	600
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	pmid2-uvp-threshold	4	u32	100
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	reg	4	u32	111
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	status	3	str	ok
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	usb-ovp-threshold	12	u32	21000 14000 7500
+qcom,qupv3_2_geni_se@8c0000/i2c@88c000/sc8581_master@6f	wpc-ovp-threshold	4	u32	21000
+smart_charge	cc_ichg_cfg	16	u32	800 100 65536 200
+smart_charge	cell_type	4	u32	1
+smart_charge	compatible	20	str	xiaomi,smart_charge
+smart_charge	enable_fv_dec_by_cc	4	u32	1
+smart_charge	name	13	str	smart_charge
+smart_charge	phandle	4	u32	1588
+smart_charge	status	3	str	ok
+smart_charge	support_cc_ichg	0	empty	
+smart_charge	support_csd	4	u32	0

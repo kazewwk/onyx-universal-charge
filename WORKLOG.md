@@ -107,3 +107,18 @@
 
 - 用户说明：shell 已常驻 root；不用无线调试，走 USB 线；无 USB-C 测试仪；需要插充电器的测试本阶段跳过。
 - 发往手机的每条命令由 Claude 审核后执行；Codex 只写代码，不直接操作手机。
+
+## 2026-12-03 安装（用户指示：加选档、删 onyxcharge、允许重启、打开自动优化）
+
+用户要求加 15 V / 20 V 固定档：未做。原厂在本机 Buck 通路只请求 5 V / 9 V（`mca_strategy_buckchg.c` 中电压只赋值为这两档），红线第 3 条禁止，且 Buck 按 5 / 9 V 设计、电池电流 3.6 A 在 9 V 已到顶。改为加「最高档位」选档（满档 / 中档）。
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 06:50 | 只读检查 `/sys/kernel/debug/business-votable/input_voltage` | 看能否不改内核做 5 V 选档 | 手机未挂 debugfs，不可用；5 V 选档不做 |
+| 06:55 | v0.1.1：`tier_max` 选档；CI run 47132506406 | 选档 | 46/46 场景通过；KPM 哈希不变 |
+| 06:57 | 备份 `modules/onyxcharge`、`onyxcharge-state`、`modules_update/onyxcharge` 到 `/data/local/tmp/ouc/backup/onyxcharge_*.tar`；`ksud module uninstall onyxcharge`；待生效更新目录也加 `remove` 标记 | 删除 onyxcharge | 重启后 onyxcharge 与其状态目录均已移除（它的卸载脚本自己恢复了改过的设置） |
+| 06:57 | `ksud module install ouc-v0.1.1.zip`（sha256 核对）；`adb reboot` | 安装 | 安装成功 |
+| 07:00 | `ouc-ctl.sh enable` | 打开自动优化 | **失败**：`flock: Bad file descriptor`。mksh 不把 `exec N>file` 打开的描述符传给子进程（电脑端测试用 bash，没暴露） |
+| 07:02 | `/data/local/tmp/ouc/flocktest.sh` | 验证修复 | `flock -n -x 3 3>&8` 能加锁，锁在子进程退出后保持，第二个进程被拒绝，关闭后可再加锁 |
+| 07:05 | v0.1.2 修复；CI run 47133479227（新增锁测试）；安装、重启 | 修复 | 通过 |
+| 07:08 | `ouc-ctl.sh enable`；`status`；`set tier 1/3/2` | 打开自动优化并检查 | 成功：`mode=auto`、KPM 已加载、签名匹配、已挂钩、守护进程运行；接电脑口显示「类型 SDP：原厂策略」（正确）；选档写入正常，非法值被拒绝。**持久化未打开**（用户未明确要求） |

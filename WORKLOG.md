@@ -56,6 +56,23 @@
 | 04:59 | `adb pull` + sha256 | 拉回 | 两端一致 `c66c98d3…3ac437`，存 `recon/raw/supp3_20261203T125859Z/`（不入库） |
 | 05:00–05:20 | `perl tools/recon/dt_decode.pl` + 对照 MCA 源码 | 原厂限值基准 | 写成 `docs/00_dt_limits.md`；公开表 `recon/dt_charging_props.tsv` 去掉无线节点并隐去电量计 `unseal_key` |
 
+## 2026-12-03 阶段 1：备份与回滚基线（用户指示继续后续阶段）
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 05:10 | `tools/backup/phase1_backup.sh info` | 列出白名单分区与大小 | 13 个镜像约 482 MB；`vendor_dlkm` 只有 `_a` 映射；手机剩余约 97 GiB |
+| 05:10 | 同脚本正式运行（第一次因 mksh 32 位整数溢出误报空间不足，改为按 KiB 比较后重跑） | 只读备份：两个槽位的 boot / init_boot / vendor_boot / dtbo / vbmeta / vbmeta_system + `vendor_dlkm_a`（`cat` 读取，不写块设备） | 3 s 完成，无错误；`boot_a` sha256 与阶段 0 一致 |
+| 05:11 | `adb pull` 到 `backup/p1_20261203T131111Z/` + 电脑端 `sha256sum -c` | 复核 | 13/13 OK（第一次因 Windows 路径超 260 字符静默失败，改短目录名后成功）；手机端副本保留在 `/data/local/tmp/ouc/backup/` |
+| 05:12 | 查 kernelsu.org 救砖文档；`ksud kpm --help` | L1/L2 回滚步骤不靠猜 | 安全模式＝开机第一屏后连续按放音量下 ≥3 次；KPM 卸载 `ksud kpm unload <name>` |
+| 05:13 | Codex 后台编写 `scripts/rollback.sh` / `.bat` | L0–L4 分级回滚 | 进行中 |
+
+## 2026-12-03 阶段 2：基线实测
+
+| 时间 | 命令 | 目的 | 结果 |
+|---|---|---|---|
+| 05:14 | `tools/chglog.sh 5 1` 试运行 | 检查每列可读 | 32 列全部有值；**电池电流负值＝充电**（接电脑口：输入 4.96 V×0.434 A≈2.15 W，电池 3.697 V×0.397 A≈1.47 W，估算）；SOC 23%、电池 28.7 ℃、温控档 0 |
+| 05:15 | `tools/chglog_start.sh 5400 1` | 后台独立记录 90 分钟，等用户换插充电宝 | pid 27900，输出 `/data/local/tmp/ouc/chglog/20261203T131522Z/` |
+
 关键初步发现（待报告核实）：已装第三方模块 `onyxcharge`「Onyx Universal Charge」v2.1.1（启用、带 WebUI、有待生效更新）；小米 MCA 充电框架（mca_* 闭源模块）+ sc8541/sc8581 电荷泵 + bq27z561 电量计；`vendor.xiaomi.hardware.micharge-service-dummy` 在运行；kallsyms 可读（kptr_restrict=2，地址为 0），充电模块符号 9058 条。
 
 ## 约定

@@ -12,6 +12,8 @@ const commands = {
   qc2Off: ctl + " set qc2 0",
   qc3On: ctl + " set qc3 1",
   qc3Off: ctl + " set qc3 0",
+  tierFull: ctl + " set tier 2",
+  tierMid: ctl + " set tier 1",
   persistOn: ctl + " persist 1",
   persistOff: ctl + " persist 0",
   capNone: ctl + " cap none",
@@ -117,13 +119,14 @@ function paint(data, forceControls = false) {
   show("battery-temp", unit(data.batt_temp_decic, 10, 1, " ℃"));
   show("connector-temp", unit(data.conn_temp_millic, 1000, 1, " ℃"));
 
-  const key = [data.mode, data.pd, data.qc2, data.qc3, data.persist, data.cap_in_ma].join("/");
+  const key = [data.mode, data.pd, data.qc2, data.qc3, data.tier_max, data.persist, data.cap_in_ma].join("/");
   if (forceControls || configKey !== key) {
     configKey = key;
     $("mode").checked = data.mode === "auto";
     $("pd").checked = data.pd === 1;
     $("qc2").checked = data.qc2 === 1;
     $("qc3").checked = data.qc3 === 1;
+    $("tier-max").value = data.tier_max === 1 ? "1" : "2";
     $("persist").checked = data.persist === 1;
     $("cap-enabled").checked = Number.isInteger(data.cap_in_ma);
     $("cap").value = data.cap_in_ma ?? 2000;
@@ -226,6 +229,10 @@ $("qc2").addEventListener("change", (event) => {
 });
 $("qc3").addEventListener("change", (event) => {
   change(event.target.checked ? commands.qc3On : commands.qc3Off, "已更新 QC3 设置");
+});
+$("tier-max").addEventListener("change", (event) => {
+  const mid = event.target.value === "1";
+  change(mid ? commands.tierMid : commands.tierFull, mid ? "最高档位：中档" : "最高档位：满档");
 });
 $("persist").addEventListener("change", (event) => {
   change(event.target.checked ? commands.persistOn : commands.persistOff, "已更新开机设置");

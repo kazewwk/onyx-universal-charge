@@ -248,13 +248,14 @@ ouc_reset_attach() {
     up_since=
 }
 
-# Inputs: sampled values, now, mode, pd/qc2/qc3, cap_in_ma, state variables
+# Inputs: sampled values, now, mode, pd/qc2/qc3, tier_max, cap_in_ma, state variables
 # (cooldown, collapse_times, xm_seen, type_seen, type_since, tier, up_since,
-# lease_active, lease_until). Outputs: desired_mask, reason, tier and the
+# lease_active, lease_until). Outputs: desired_mask, reason, tier, eff_tier and the
 # lease values l_pd_in l_pd_chg l_qc2_in l_qc2_chg l_qc3_in.
 ouc_decide() {
     local category= stable=0 need
     desired_mask=0
+    eff_tier=
     tier_note=
     [ "$usb_online" = 0 ] && ouc_reset_attach
 
@@ -327,13 +328,20 @@ ouc_decide() {
                     qc2) desired_mask=2 ;;
                     qc3) desired_mask=4 ;;
                 esac
-                if [ "$tier" = 2 ]; then reason='满档'; else reason='中档'; fi
-                [ -z "$tier_note" ] || reason="$reason（$tier_note）"
+                # The user may cap the tier (选档); temperature can still lower it.
+                eff_tier=$tier
+                [ "${tier_max:-2}" -ge "$eff_tier" ] || eff_tier=$tier_max
+                if [ "$eff_tier" = 2 ]; then reason='满档'; else reason='中档'; fi
+                if [ -n "$tier_note" ]; then
+                    reason="$reason（$tier_note）"
+                elif [ "$eff_tier" -lt "$tier" ]; then
+                    reason="$reason（手动选档）"
+                fi
             fi
         fi
     fi
 
-    ouc_tier_values "${tier:-0}"
+    ouc_tier_values "${eff_tier:-0}"
     [ "$desired_mask" != 0 ] || ouc_tier_values 0
     l_pd_in=$t_pd_in l_pd_chg=$t_pd_chg l_qc2_in=$t_qc2_in l_qc2_chg=$t_qc2_chg l_qc3_in=$t_qc3_in
     if [ -n "$cap_in_ma" ]; then
@@ -380,7 +388,7 @@ ouc_status_json() {
         esac
     fi
     printf '{"sample_uptime_s":%s,"active":%s,"cooldown":%s' "${now:-null}" "$1" "${cooldown:-0}"
-    printf ',"tier":%s,"boost_in_ma":%s,"boost_chg_ma":%s' "${tier:-null}" "$cur_in" "$cur_chg"
+    printf ',"tier":%s,"boost_in_ma":%s,"boost_chg_ma":%s' "${eff_tier:-${tier:-null}}" "$cur_in" "$cur_chg"
     ouc_json_string_field reason "$reason"
     printf ',"usb_online":%s,"vbus_uv":%s,"ibus_ua":%s' "${usb_online_num:-null}" "${vbus_uv:-null}" "${ibus_ua:-null}"
     printf ',"batt_uv":%s,"batt_ua":%s,"capacity":%s' "${batt_uv:-null}" "${batt_ua:-null}" "${capacity:-null}"

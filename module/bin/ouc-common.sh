@@ -19,6 +19,7 @@ ouc_defaults() {
     pd=1
     qc2=1
     qc3=1
+    tier_max=2
     cap_in_ma=
 }
 
@@ -42,6 +43,7 @@ ouc_load_config() {
                 pd=0|pd=1) pd=$setting ;;
                 qc2=0|qc2=1) qc2=$setting ;;
                 qc3=0|qc3=1) qc3=$setting ;;
+                tier_max=1|tier_max=2) tier_max=$setting ;;
                 cap_in_ma=none) cap_in_ma= ;;
                 cap_in_ma=*) ouc_cap_ok "$setting" || return 1; cap_in_ma=$setting ;;
                 *) return 1 ;;
@@ -53,8 +55,8 @@ ouc_load_config() {
 
 ouc_save_config() {
     local tmp="$OUC_DIR/config.tmp"
-    if printf 'mode=%s\npersist=%s\npd=%s\nqc2=%s\nqc3=%s\ncap_in_ma=%s\n' \
-        "$mode" "$persist" "$pd" "$qc2" "$qc3" "${cap_in_ma:-none}" > "$tmp" &&
+    if printf 'mode=%s\npersist=%s\npd=%s\nqc2=%s\nqc3=%s\ntier_max=%s\ncap_in_ma=%s\n' \
+        "$mode" "$persist" "$pd" "$qc2" "$qc3" "$tier_max" "${cap_in_ma:-none}" > "$tmp" &&
         mv -f "$tmp" "$OUC_DIR/config"; then
         return 0
     fi
@@ -173,8 +175,8 @@ ouc_status() {
     # Telemetry is sampled by the daemon. Configuration and the kernel state
     # are read for this request.
     ouc_kernel_status
-    printf '%s,"mode":"%s","persist":%s,"pd":%s,"qc2":%s,"qc3":%s,"cap_in_ma":%s,%s}\n' \
-        "${status_line%?}" "$mode" "$persist" "$pd" "$qc2" "$qc3" "${cap_in_ma:-null}" "$kpm_json"
+    printf '%s,"mode":"%s","persist":%s,"pd":%s,"qc2":%s,"qc3":%s,"tier_max":%s,"cap_in_ma":%s,%s}\n' \
+        "${status_line%?}" "$mode" "$persist" "$pd" "$qc2" "$qc3" "$tier_max" "${cap_in_ma:-null}" "$kpm_json"
 }
 
 # Decode the KPM status word (kpm/ouc-control.h, OUC_ST_*). ksud prints the

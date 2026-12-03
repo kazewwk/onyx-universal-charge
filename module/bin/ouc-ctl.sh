@@ -6,7 +6,7 @@ OUC_MODULE=${0%/*}/..
 . "$OUC_MODULE/bin/ouc-lifecycle.sh"
 
 ouc_usage() {
-    printf '%s\n' '用法：ouc-ctl.sh status|enable|disable|set pd|qc2|qc3 0|1|cap 500–2000|none|persist 0|1|restore|log' >&2
+    printf '%s\n' '用法：ouc-ctl.sh status|enable|disable|set pd|qc2|qc3 0|1|set tier 1|2|cap 500–2000|none|persist 0|1|restore|log' >&2
     exit 2
 }
 
@@ -21,7 +21,7 @@ case "$#:${1-}" in
         ;;
     1:enable|1:disable|1:restore) ;;
     3:set)
-        case "$2:$3" in pd:0|pd:1|qc2:0|qc2:1|qc3:0|qc3:1) ;; *) ouc_usage ;; esac
+        case "$2:$3" in pd:0|pd:1|qc2:0|qc2:1|qc3:0|qc3:1|tier:1|tier:2) ;; *) ouc_usage ;; esac
         ;;
     2:cap)
         [ "$2" = none ] || ouc_cap_ok "$2" || ouc_usage
@@ -53,7 +53,7 @@ case $1 in
         ouc_disable
         ;;
     set)
-        case $2 in pd) pd=$3 ;; qc2) qc2=$3 ;; qc3) qc3=$3 ;; esac
+        case $2 in pd) pd=$3 ;; qc2) qc2=$3 ;; qc3) qc3=$3 ;; tier) tier_max=$3 ;; esac
         ouc_save_config
         ;;
     cap)

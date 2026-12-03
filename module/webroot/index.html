@@ -50,6 +50,7 @@
       <h2 id="control-heading">优化设置</h2>
       <fieldset id="controls" aria-labelledby="control-heading" disabled>
         <label class="row"><span>自动优化</span><input type="checkbox" id="mode" role="switch"></label>
+        <label class="row"><span>最高档位<small>选中档时温度再低也只用中档；温度高时照样自动降</small></span><select id="tier-max"><option value="2">满档</option><option value="1">中档</option></select></label>
         <label class="row"><span>PD 固定档<small>满档 2000 / 3600 mA</small></span><input type="checkbox" id="pd" role="switch"></label>
         <label class="row"><span>QC3<small>满档输入 2000 mA</small></span><input type="checkbox" id="qc3" role="switch"></label>
         <label class="row"><span>QC2<small>满档 1600 / 3600 mA</small></span><input type="checkbox" id="qc2" role="switch"></label>
@@ -69,6 +70,7 @@
             <li>电池 38–42 ℃ 或接口 42–50 ℃：中档（PD 1800 / 3300，QC3 1800，QC2 1400 / 3300 mA）</li>
             <li>电池 ≥ 42 ℃、接口 ≥ 50 ℃、电池 &lt; 15 ℃ 或电量 ≥ 80%：回原厂</li>
             <li>降档立即生效；温度回落后稳定 30 秒才升档</li>
+            <li>「最高档位」只能往下选，不会突破上面的温度限制</li>
             <li>原厂温控照常生效，实际电流取两者中较低的</li>
           </ul>
         </details>

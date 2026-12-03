@@ -148,6 +148,7 @@ write "$auth/verified" 0
 pd=0; at 1180; check 'PD 开关关闭' 0 '该协议的优化已关闭'; pd=1
 cap_in_ma=1500; at 1182; check '用户上限 1500' 1 '满档'; values '1500/3600 1500/3600 1500'
 cap_in_ma=
+tier_max=1; at 1183; check '手动选中档' 1 '中档（手动选档）'; values '1800/3300 1400/3300 1800'; tier_max=2
 
 # --- Xiaomi charger: any signal latches "no boost" until unplug
 write "$auth/adapter_svid" 2717; at 1184; check 'SVID 2717' 0 '检测到小米充电器'
@@ -181,14 +182,14 @@ lease_active=0
 write "$usb/online" 0; at 1304; check '拔出清冷却' 0 '未连接'
 
 # --- config: round trip, qc3 key, old config without qc3
-cap_in_ma=1550; persist=1; qc3=0
+cap_in_ma=1550; persist=1; qc3=0; tier_max=1
 ouc_save_config
 ouc_defaults
 ouc_load_config
-[ "$mode:$persist:$pd:$qc2:$qc3:$cap_in_ma" = auto:1:1:1:0:1550 ]
+[ "$mode:$persist:$pd:$qc2:$qc3:$tier_max:$cap_in_ma" = auto:1:1:1:0:1:1550 ]
 write "$OUC_DIR/config" $'mode=auto\npersist=0\npd=1\nqc2=1\ncap_in_ma=none'
 ouc_load_config
-[ "$qc3" = 1 ]
+[ "$qc3:$tier_max" = 1:2 ]
 write "$OUC_DIR/config" $'mode=auto\nmode=off'
 if ouc_load_config; then exit 1; fi
 ouc_cap_ok 500 && ouc_cap_ok 2000 && ! ouc_cap_ok 499 && ! ouc_cap_ok 2001 &&
@@ -199,7 +200,7 @@ printf 'OK 配置往返、旧配置兼容、重复键与 cap 非法输入\n'
 ouc_defaults; mode=auto; ouc_save_config
 out=$(ouc_status)
 case $out in
-    *'"active":false'*'"tier":null'*'"reason":"守护进程无新读数'*'"qc3":1'*'"kpm":{"loaded":false}}') ;;
+    *'"active":false'*'"tier":null'*'"reason":"守护进程无新读数'*'"qc3":1,"tier_max":2,'*'"kpm":{"loaded":false}}') ;;
     *) printf 'FAIL status JSON: %s\n' "$out" >&2; exit 1 ;;
 esac
 printf 'OK 无守护进程/无 KPM 时状态 JSON\n%s\n' "$out"

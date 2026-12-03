@@ -16,7 +16,8 @@ OUC_MODULE=$MODPATH
 ouc_kpm list >/dev/null 2>&1 &&
     ouc_kpm control --help >/dev/null 2>&1 || abort 'SukiSU KPM 接口不可用。'
 
-if [ -d /data/adb/modules/onyxcharge ] && [ ! -e /data/adb/modules/onyxcharge/disable ]; then
+if [ -d /data/adb/modules/onyxcharge ] && [ ! -e /data/adb/modules/onyxcharge/disable ] &&
+    [ ! -e /data/adb/modules/onyxcharge/remove ]; then
     ui_print '警告：检测到已启用的 onyxcharge，请避免与 OUC 同时使用。'
 fi
 

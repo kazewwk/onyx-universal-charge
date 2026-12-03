@@ -72,18 +72,25 @@ ouc_kpm() {
     fi
 }
 
+# $1 = descriptor opened with `exec N>file`, then flock options.
+# mksh keeps descriptors from a bare `exec N>file` away from child processes,
+# so flock gets a duplicate on fd 3: same open file description, so the lock
+# stays held until the shell closes N.
 ouc_flock() {
+    local fd=$1
+    shift
+    case $fd in [3-9]) ;; *) return 1 ;; esac
     if command -v flock >/dev/null 2>&1; then
-        command flock "$@"
+        command flock "$@" 3 3>&$fd
     else
-        /data/adb/ksu/bin/busybox flock "$@"
+        /data/adb/ksu/bin/busybox flock "$@" 3 3>&$fd
     fi
 }
 
 # The SDK keeps one ctl0 argument buffer per loaded KPM.
 ouc_kpm_serial() (
     exec 7>"$OUC_DIR/kpm.lock" || exit 1
-    ouc_flock -x 7 || exit 1
+    ouc_flock 7 -x || exit 1
     ouc_kpm "$@"
 )
 
@@ -100,7 +107,7 @@ ouc_control_lock() {
     umask 077
     mkdir -p "$OUC_DIR" || return 1
     exec 8>"$OUC_DIR/control.lock" || return 1
-    if ! ouc_flock -n -x 8; then
+    if ! ouc_flock 8 -n -x; then
         printf '%s\n' 'ouc: 另一项操作进行中，或文件锁不可用' >&2
         return 1
     fi

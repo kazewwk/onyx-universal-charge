@@ -11,7 +11,7 @@ OUC_MODULE=${0%/*}/..
 umask 077
 mkdir -p "$OUC_DIR" || exit 1
 exec 9>"$OUC_DIR/daemon.lock" || exit 1
-ouc_flock -n -x 9 || exit 1
+ouc_flock 9 -n -x || exit 1
 ouc_proc_start "$$" || exit 1
 
 ouc_finish() {

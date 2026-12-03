@@ -26,7 +26,7 @@ cp -R -- "$repo/module/." "$staging/module/"
 cp -- "$repo/kpm/ouc.kpm" "$staging/ouc.kpm"
 cp -- "$staging/ouc.kpm" "$staging/module/ouc.kpm"
 chmod 0755 "$staging/module/"*.sh "$staging/module/bin/ouc-ctl.sh" "$staging/module/bin/ouc-daemon.sh"
-zip_name=ouc-v0.1.1.zip
+zip_name=ouc-v0.1.2.zip
 
 (
     cd -- "$staging/module"

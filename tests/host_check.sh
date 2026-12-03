@@ -181,6 +181,21 @@ write "$usb/voltage_now" 9000000; at 1302; check '冷却保持' 0 '不再提升'
 lease_active=0
 write "$usb/online" 0; at 1304; check '拔出清冷却' 0 '未连接'
 
+# --- lock helper: the lock must outlive the flock child and block others
+if command -v flock >/dev/null 2>&1; then
+    exec 8>"$OUC_DIR/t.lock"
+    ouc_flock 8 -n -x
+    if ( exec 9>"$OUC_DIR/t.lock"; ouc_flock 9 -n -x ); then
+        printf 'FAIL lock not held\n' >&2; exit 1
+    fi
+    exec 8>&-
+    ( exec 9>"$OUC_DIR/t.lock"; ouc_flock 9 -n -x )
+    if ouc_flock 1 -n -x; then
+        printf 'FAIL fd 1 accepted\n' >&2; exit 1
+    fi
+    printf 'OK 文件锁：子进程退出后仍持有，第二个进程被拒绝\n'
+fi
+
 # --- config: round trip, qc3 key, old config without qc3
 cap_in_ma=1550; persist=1; qc3=0; tier_max=1
 ouc_save_config

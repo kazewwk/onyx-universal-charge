@@ -80,7 +80,11 @@ write "$qcom/pd_verifed" 0
 write "$auth/verify_process" 0
 write "$auth/verified" 0
 write "$auth/adapter_svid" 0000
-write "$iface/input_suspend" 0
+# As on the device: suspend_status is the OR of the suspend votes and
+# input_suspend lists them, empty (0 bytes) when no client has voted.
+write "$iface/suspend_status" 0
+: > "$iface/input_suspend"
+write "$batt/status" Charging
 write "$iface/iin_limit" '  buck eff_client:wire_chg_type 1600  '
 write "$iface/ichg_limit" $'buck "eff_client" wire\\chg_type 3000\nraw second line\t'
 write "$thermal/wired_ctrl_limit" 0
@@ -189,6 +193,30 @@ at 1300; lease_until=1308; check '塌陷第 4 次' 0 '不再提升'
 write "$usb/voltage_now" 9000000; at 1302; check '冷却保持' 0 '不再提升'
 lease_active=0
 write "$usb/online" 0; at 1304; check '拔出清冷却' 0 '未连接'
+
+# --- input suspend gate (v0.1.2 bug: the empty vote list read as "unknown")
+write "$qcom/real_type" PD; write "$usb/online" 1
+at 1306; check 'PD 再插入' 0 '等待充电器类型稳定'
+at 1336; check '空投票列表+充电中 满档' 1 '满档'
+write "$iface/suspend_status" 1; at 1338; check 'suspend_status=1' 0 '驱动报告输入已暂停'
+write "$iface/suspend_status" 0
+write "$iface/input_suspend" 'buck eff_client:thermal 1'; at 1340; check '投票明细为暂停' 0 '驱动报告输入已暂停'
+write "$iface/input_suspend" $'buck eff_client:a 0\nbuck eff_client:b 0'; at 1342; check '多条 0 票' 1 '满档'
+write "$iface/input_suspend" $'buck eff_client:a 0\ngarbled'; at 1344; check '明细无法识别' 0 '暂停状态不可确认'
+: > "$iface/input_suspend"
+rm -f "$iface/suspend_status"; at 1346; check 'suspend_status 缺失' 0 '暂停状态不可确认'
+write "$iface/suspend_status" 2; at 1348; check 'suspend_status 异常值' 0 '暂停状态不可确认'
+write "$iface/suspend_status" 0
+write "$batt/status" 'Not charging'; at 1350; check '未在充电' 0 '尚未确认持续充电'
+write "$batt/status" Charging; write "$usb/current_now" 0; at 1352; check 'IBUS 为 0' 0 '尚未确认持续充电'
+write "$usb/current_now" -1900000; at 1354; check 'IBUS 为负' 0 '尚未确认持续充电'
+write "$usb/current_now" 1900000
+write "$iface/iin_limit" 'buck eff_client:x 0'; at 1356; check 'Buck 限流为 0' 0 '输入限流回读未确认'
+write "$iface/iin_limit" 'cp eff_client:x 1600'; at 1358; check '非 Buck 限流' 0 '输入限流回读未确认'
+write "$iface/iin_limit" $'buck eff_client:x 1600\nbuck eff_client:y 900'; at 1360; check '限流多行' 0 '输入限流回读未确认'
+write "$iface/iin_limit" 'buck eff_client:volt_limit 500'; at 1362; check '真机格式 限流 500' 1 '满档'
+write "$iface/iin_limit" '  buck eff_client:wire_chg_type 1600  '
+write "$usb/online" 0; at 1364; check '拔出 3' 0 '未连接'
 
 # --- lock helper: the lock must outlive the flock child and block others
 if command -v flock >/dev/null 2>&1; then

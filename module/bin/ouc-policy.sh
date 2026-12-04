@@ -88,6 +88,47 @@ ouc_find_conn_temp() {
     done
 }
 
+# MCA reports input suspend in two places. suspend_status is the OR of all
+# suspend votes; input_suspend lists the individual votes and is EMPTY when no
+# client has voted, which is the normal state on the device. v0.1.2 required
+# input_suspend to read "0", so the empty list read as "unknown" and OUC never
+# boosted. Now: suspend_status 1 or any "... 1" vote -> suspended; an
+# unrecognised vote line -> unknown. Because an aggregate of 0 can also mean
+# "no backend voted", boosting additionally needs live evidence: the battery
+# is charging, VBUS carries current, and the Buck input limit reads back > 0.
+# Sets input_suspend to 0 (clear), 1 (suspended) or empty (unknown) and
+# suspend_note to the reason shown while unknown.
+ouc_sample_suspend() {
+    local iface=$1 ps=$2 votes detail limit
+    suspend_note='暂停状态不可确认：按原厂策略'
+    input_suspend=
+    ouc_read_text "$iface/suspend_status" || return 0
+    case $value in 1) input_suspend=1; return 0 ;; 0) ;; *) return 0 ;; esac
+    ouc_read_text "$iface/input_suspend" || return 0
+    # Walk the lines with parameter expansion: a here-document would make mksh
+    # create a temporary file on every sample.
+    votes=$value
+    while :; do
+        detail=${votes%%"$ouc_nl"*}
+        case $detail in
+            ''|0|*' eff_client:'*' 0') ;;
+            1|*' eff_client:'*' 1') input_suspend=1; return 0 ;;
+            *) return 0 ;;
+        esac
+        case $votes in *"$ouc_nl"*) votes=${votes#*"$ouc_nl"} ;; *) break ;; esac
+    done
+    suspend_note='尚未确认持续充电：按原厂策略'
+    ouc_read "$ps/battery/status" && [ "$value" = Charging ] || return 0
+    [ "$usb_online" = 1 ] && ouc_uint "$ibus_ua" && [ "$ibus_ua" -gt 0 ] || return 0
+    suspend_note='输入限流回读未确认：按原厂策略'
+    limit=$iin_limit
+    limit=${limit#"${limit%%[! 	]*}"}
+    limit=${limit%"${limit##*[! 	]}"}
+    case $limit in *"$ouc_nl"*) return 0 ;; 'buck eff_client:'*' '*) ;; *) return 0 ;; esac
+    ouc_uint "${limit##* }" && [ "${limit##* }" -gt 0 ] || return 0
+    input_suspend=0
+}
+
 ouc_sample() {
     local ps="$1/class/power_supply"
     local qb="$1/class/qcom-battery"
@@ -120,8 +161,8 @@ ouc_sample() {
     ouc_read "$auth/verify_process"; verify_process=$value
     ouc_read "$auth/verified"; verified=$value
     ouc_read "$auth/adapter_svid"; adapter_svid=$value
-    ouc_read "$iface/input_suspend"; input_suspend=$value
     ouc_read_text "$iface/iin_limit"; iin_limit=$value
+    ouc_sample_suspend "$iface" "$ps"
     ouc_read_text "$iface/ichg_limit"; ichg_limit=$value
     ouc_read_text "${3}mca_charger_thermal/wired_ctrl_limit"; wired_ctrl_limit=$value
 }
@@ -310,8 +351,10 @@ ouc_decide() {
             reason="SOC $capacity% ≥ $OUC_SOC_STOP%：原厂策略"
         elif [ "$health" != Good ]; then
             reason="电池健康状态为 ${health:-未知}"
+        elif [ "$input_suspend" = 1 ]; then
+            reason='驱动报告输入已暂停：按原厂策略'
         elif [ "$input_suspend" != 0 ]; then
-            reason="输入暂停状态为 ${input_suspend:-未知}"
+            reason=${suspend_note:-暂停状态不可确认：按原厂策略}
         elif ! ouc_uint "$vbus_uv"; then
             reason='VBUS 不可读'
         else

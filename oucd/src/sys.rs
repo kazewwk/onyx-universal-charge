@@ -350,6 +350,7 @@ pub struct FakeSys {
     files: std::cell::RefCell<std::collections::BTreeMap<String, (Vec<u8>, u64)>>,
     pub time: std::cell::Cell<u64>,
     pub votes: std::cell::RefCell<Vec<(String, String)>>,
+    pub commands: std::cell::RefCell<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -393,8 +394,11 @@ impl Sys for FakeSys {
         self.now()
     }
 
-    fn command(&self, _program: &str, _args: &[&str]) -> io::Result<String> {
-        Ok(String::new())
+    fn command(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        self.commands.borrow_mut().push(format!("{program} {}", args.join(" ")));
+        // Services count as running, as on a booted phone.
+        let service = program == "getprop" && args.first().is_some_and(|arg| arg.starts_with("init.svc."));
+        Ok(if service { "running\n".to_owned() } else { String::new() })
     }
 
     fn mutate(&self, path: &str, op: Mutation<'_>) -> io::Result<()> {

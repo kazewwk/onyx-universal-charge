@@ -426,12 +426,16 @@ impl Installer {
     }
 
     fn cleanup(&mut self, sys: &impl Sys, events: &mut EventLog, failed: bool) {
-        let had_overrides = !self.records.is_empty() || self.verification.is_some();
         self.work = None;
         self.verification = None;
         self.expected.clear();
         let removed = remove_all(sys, events);
-        let needs_restart = failed || had_overrides || self.cleanup_retry
+        // Restart only when this call changed files (or something failed).
+        // After `oucd ctl restore` the files are already gone and mi_thermald
+        // was already restarted; a second ctl.restart within 5 s makes init
+        // hold the service down until 5 s after its last start (seen on the
+        // device: about 4.4 s without mi_thermald).
+        let needs_restart = failed || self.cleanup_retry
             || removed.as_ref().map_or(true, |changed| *changed);
         let restarted = if needs_restart { restart(sys) } else { Ok(()) };
         self.cleanup_retry = removed.is_err() || restarted.is_err();
@@ -562,6 +566,38 @@ mod tests {
         assert!(!sys.exists(&format!("{OVERRIDE_DIR}/thermal-normal.conf")));
         assert!(!sys.exists(&format!("{OVERRIDE_DIR}/thermal-mgame.conf")));
         assert!(!sys.exists(LIST));
+    }
+
+    #[test]
+    fn cleanup_after_an_external_restore_does_not_restart_again() {
+        let restarts = |sys: &FakeSys| {
+            sys.commands.borrow().iter().filter(|c| c.as_str() == "setprop ctl.restart mi_thermald").count()
+        };
+        let sys = device_like();
+        let mut installer = Installer::default();
+        let mut events = EventLog::load(&sys);
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert_eq!(restarts(&sys), 1);
+        sys.time.set(1);
+        sys.put(DECRYPTED, format!("[SIC-BAT]\n{OUC_TRIG}\n"));
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert_eq!(installer.status().state, State::Verified);
+        // `oucd ctl restore` removed the files and restarted mi_thermald.
+        assert!(remove_all(&sys, &mut events).unwrap());
+        sys.commands.borrow_mut().clear();
+        installer.tick(&sys, Desired::Stock, &mut events);
+        assert_eq!(installer.status().state, State::Removed);
+        assert_eq!(restarts(&sys), 0, "{:?}", sys.commands.borrow());
+        // A cleanup that removes the files itself still restarts once.
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        sys.time.set(2);
+        sys.put(DECRYPTED, format!("[SIC-BAT]\n{OUC_TRIG}\n"));
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert_eq!(installer.status().state, State::Verified);
+        sys.commands.borrow_mut().clear();
+        installer.tick(&sys, Desired::Stock, &mut events);
+        assert!(!sys.exists(&format!("{OVERRIDE_DIR}/thermal-normal.conf")));
+        assert_eq!(restarts(&sys), 1);
     }
 
     #[test]

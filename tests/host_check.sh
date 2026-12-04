@@ -23,9 +23,19 @@ if [[ ${1:-} = static ]]; then
     # using them are forbidden, including paths built with a directory variable.
     hazards='board_sensor_temp|board_temp|temp_state|connector_temp[[:alnum:]_]*|wired_thermal_remove|wired_chg_curr|wired_ctrl_limit|debug_ctrl|input_suspend|shipmode[[:alnum:]_]*|fake_[[:alnum:]_]+|pd_verifed|mos_ctrl|lpd_[[:alnum:]_]+|ovpgate|fsw|input_current_limit|constant_charge_current|charge_control_limit|power_limit'
     clients='[[:alnum:]_]*(MTBF|mtbf|shell)[[:alnum:]_]*[[:space:]]+(buck|quick|all|main_buck|aux_buck|quick_main|quick_aux|div[124])([[:space:]]|$)'
-    shell_pattern='setprop|resetprop|> */sys|> */proc|>> */sys|tee +/sys|thermal.*>|dd |fastboot|insmod|rmmod|/dev/block'
+    # The module scripts never write sysfs/procfs, set props or touch partitions.
+    # One reviewed exception, tagged "ouc-allow: cgroup-detach": ouc_detach
+    # moves a daemon out of the app cgroup and resets its OOM score (process
+    # management, not charging). Exactly two tagged lines, in ouc-common.sh.
+    shell_pattern='setprop|resetprop|> */sys|> */proc|>> */sys|tee +/sys|thermal.*>|dd |fastboot|insmod|rmmod|/dev/block|> *"?\$\{?OUC_(SYS|PROC|ACCT)'
     sinks="(>|tee[[:space:]])[[:space:]]*[^[:space:];|<>]*($hazards|thermal_zone[0-9]+/temp|power_supply/[^/]+/temp)([^[:alnum:]_]|$)"
-    if grep -nE "$shell_pattern|$sinks|$clients" "${module_scripts[@]}"; then
+    tag='ouc-allow: cgroup-detach'
+    if [ "$(cat "${module_scripts[@]}" | grep -c "$tag")" != 2 ] ||
+        [ "$(grep -c "$tag" module/bin/ouc-common.sh)" != 2 ]; then
+        printf 'FAIL the cgroup-detach exception must be exactly 2 lines in ouc-common.sh\n' >&2
+        exit 1
+    fi
+    if grep -nE "$shell_pattern|$sinks|$clients" "${module_scripts[@]}" | grep -v "$tag"; then
         printf 'FAIL forbidden shell pattern\n' >&2
         exit 1
     fi
@@ -257,4 +267,26 @@ ouc_disable
 ouc_load_config
 [ "$mode" = off ]
 printf 'OK disable: off -> stop -> unload, mode=off\n'
+
+# --- leave the app cgroup, reset OOM score, boot-session marker (fake trees)
+OUC_ACCT=$test_dir/acct
+write "$OUC_SYS/fs/cgroup/cgroup.procs" ''
+write "$OUC_ACCT/cgroup.procs" ''
+write "$OUC_PROC/$$/oom_score_adj" 905
+ouc_detach
+[ "$(cat "$OUC_SYS/fs/cgroup/cgroup.procs")" = "$$" ]
+[ "$(cat "$OUC_ACCT/cgroup.procs")" = "$$" ]
+[ "$(cat "$OUC_PROC/$$/oom_score_adj")" = 0 ]
+write "$OUC_PROC/sys/kernel/random/boot_id" aaaa-1111
+ouc_session_clear
+if ouc_session_active; then exit 1; fi
+ouc_session_mark
+ouc_session_active
+write "$OUC_PROC/sys/kernel/random/boot_id" bbbb-2222
+if ouc_session_active; then exit 1; fi
+ouc_session_mark
+ouc_session_active
+ouc_disable
+if ouc_session_active; then exit 1; fi
+printf 'OK 脱离 App cgroup、OOM 复位、开机会话标记（换开机即失效，disable 清除）\n'
 printf '\n%d scenario checks passed\n' "$pass"

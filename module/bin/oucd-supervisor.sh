@@ -1,8 +1,15 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# Started from service.sh or from the WebUI. A new session and the root cgroup
+# keep it alive when the manager app is cleared from recents.
+if [ "${OUC_DETACHED:-0}" != 1 ] && command -v setsid >/dev/null 2>&1; then
+    export OUC_DETACHED=1
+    exec setsid /system/bin/sh "$0"
+fi
 OUC_MODULE=${0%/*}/..
 . "$OUC_MODULE/bin/ouc-common.sh"
+ouc_detach
 
 binary=$OUC_MODULE/bin/oucd
 [ -x "$binary" ] || exit 1

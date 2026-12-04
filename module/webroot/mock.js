@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Demo backend for previewing the WebUI in a normal browser (no KernelSU).
+// It answers the same `oucd ctl ...` commands with simulated data. The numbers
+// are a toy thermal model, not measurements; the UI labels this mode clearly.
+"use strict";
+
+(function () {
+  const LIMITS = {
+    profiles: { batt: [34, 44], skin: [36, 46], conn: [38, 50], chg: [40, 56], max_ma: [1000, 13500] },
+    hard: { batt: [40, 46], skin: [40, 46], conn: [42, 52], chg: [45, 60] },
+    soc_taper: { start: [70, 100], delta_c: [0, 5] },
+    bypass: { soc_min: [10, 80] },
+  };
+  const DEFAULTS = {
+    v: 2,
+    mode: "smart",
+    profiles: {
+      screen_off: { batt: 42, skin: 44, conn: 46, chg: 52, max_ma: 13500 },
+      screen_on: { batt: 40, skin: 41, conn: 45, chg: 50, max_ma: 13500 },
+      game: { batt: 38, skin: 40, conn: 44, chg: 48, max_ma: 8000 },
+      cooler: { batt: 41, skin: 43, conn: 46, chg: 52, max_ma: 13500 },
+    },
+    hard: { batt: 46, skin: 46, conn: 52, chg: 60 },
+    soc_taper: { start: 85, delta_c: 2 },
+    game_apps: ["com.miHoYo.Yuanshen", "com.tencent.tmgp.sgame", "com.tencent.ig"],
+    cooler: "auto",
+    bypass: { enabled: false, only_game: true, soc_min: 20 },
+    boost: { enabled: true, pd: true, qc2: true, qc3: true, tier_max: 2 },
+  };
+  const config = JSON.parse(JSON.stringify(DEFAULTS));
+  const LABEL = { batt: "电池", conn: "USB 接口", chg: "充电芯片", skin: "机身" };
+
+  // Illustrative stock curve (skin temp -> max battery current), demo only.
+  const STOCK = [[30, 15600], [31.8, 10600], [34, 7000], [36, 5000], [37.5, 2500], [38.5, 2000], [41.5, 1500], [43, 1000], [45, 500]];
+  const ENVELOPE = [[30, 13500], [40, 11000], [42, 8000], [43.5, 5000], [44.5, 3000], [45.5, 1500], [46.5, 500]];
+  const stepAt = (pts, t) => { let v = pts[0][1]; for (const [x, y] of pts) if (t >= x) v = y; return v; };
+
+  const amb = 26;
+  const s = {
+    t: Math.floor(Date.now() / 1000) - 1800, soc: 18, target: 3000, ibat: 3000,
+    T: { batt: 30, conn: 29, chg: 31, skin: 30 }, hist: { batt: [], conn: [], chg: [], skin: [] },
+    scene: "screen_off", state: "full", limiter: "none", headroom: 9, since: 0,
+    events: [], seq: 0, history: [], guard: false, bypass: false,
+  };
+
+  function event(level, code, msg) {
+    s.events.push({ ts: s.t, level, code, msg });
+    if (s.events.length > 300) s.events.shift();
+    s.seq++;
+  }
+
+  function sceneFor(elapsed) {
+    if (config.cooler === "on") return "cooler";
+    if (elapsed < 600) return "screen_off";
+    if (elapsed < 1250) return "screen_on";
+    if (elapsed < 1700) return "game";
+    return "screen_on";
+  }
+
+  function rate(id) {
+    const h = s.hist[id];
+    if (h.length < 10) return 0;
+    return ((h[h.length - 1] - h[0]) / (h.length - 1)) * 60;
+  }
+
+  let elapsed = 0;
+  function step() {
+    s.t += 1;
+    elapsed += 1;
+    const scene = sceneFor(elapsed);
+    if (scene !== s.scene) {
+      const names = { screen_off: "息屏", screen_on: "亮屏", game: "游戏", cooler: "散热器" };
+      event("info", "scene", `场景切换：${names[s.scene]} → ${names[scene]}`);
+      s.scene = scene;
+    }
+    const p = config.profiles[scene];
+    const taper = s.soc >= config.soc_taper.start ? config.soc_taper.delta_c : 0;
+    const sets = { batt: p.batt - taper, skin: p.skin, conn: p.conn, chg: p.chg };
+    const mode = config.mode;
+    const offset = mode === "balanced" ? -2 : 0;
+
+    const I = s.ibat / 1000;
+    const load = scene === "game" ? 4 : scene === "screen_on" ? 1.5 : 0;
+    const cool = scene === "cooler" ? -5 : 0;
+    const eq = {
+      batt: amb + 0.6 * I + 0.09 * I * I + load * 0.6 + cool,
+      conn: amb + 1.1 * I + cool * 0.5,
+      chg: amb + 1.7 * I + load * 0.5 + cool,
+      skin: 0,
+    };
+    s.T.batt += (eq.batt - s.T.batt) / 280;
+    s.T.conn += (eq.conn - s.T.conn) / 110;
+    s.T.chg += (eq.chg - s.T.chg) / 90;
+    eq.skin = 0.55 * s.T.batt + 0.25 * s.T.chg + 0.2 * amb + 1.2 + load * 0.9 + cool * 0.4;
+    s.T.skin += (eq.skin - s.T.skin) / 160;
+    for (const id in s.T) {
+      s.hist[id].push(s.T[id]);
+      if (s.hist[id].length > 60) s.hist[id].shift();
+    }
+
+    const cvMax = s.soc > 80 ? Math.max(500, 13500 * (1 - (s.soc - 80) / 21)) : 13500;
+    const envMax = stepAt(ENVELOPE, s.T.skin);
+    const ceiling = Math.min(p.max_ma, cvMax, envMax);
+    let worst = Infinity, lim = "none";
+    for (const id in sets) {
+      const pred = s.T[id] + rate(id) * 1.5;
+      const e = sets[id] + offset - pred;
+      if (e < worst) { worst = e; lim = id; }
+    }
+    const prevState = s.state, prevLim = s.limiter;
+    const hardHit = Object.keys(config.hard).find((id) => s.T[id] >= config.hard[id]);
+    if (mode === "stock") {
+      s.target = stepAt(STOCK, s.T.skin);
+      s.state = "stock";
+      lim = "none";
+    } else if (hardHit) {
+      s.target = stepAt(STOCK, s.T.skin);
+      s.state = "guard";
+      lim = hardHit;
+    } else {
+      const want = s.target + worst * 120;
+      if (want < s.target) s.target = Math.max(500, want);
+      else if (elapsed % 5 === 0) s.target = Math.min(want, s.target + 250);
+      s.target = Math.min(s.target, ceiling);
+      if (s.target >= ceiling - 50) { s.state = "full"; lim = ceiling === cvMax ? "soc" : ceiling === envMax ? "envelope" : "max"; }
+      else s.state = worst < 0.5 ? "regulating" : "holding";
+    }
+    s.bypass = config.bypass.enabled && scene === "game" && s.soc >= config.bypass.soc_min && mode !== "stock" && !hardHit;
+    if (s.bypass) s.state = "bypass";
+    s.ibat += ((s.bypass ? 0 : s.target) - s.ibat) / 4;
+    s.soc = Math.min(100, s.soc + (s.ibat / 7550 / 3600) * 100);
+    s.limiter = lim;
+    s.headroom = Number.isFinite(worst) ? worst : 0;
+    s.since = s.state === prevState && lim === prevLim ? s.since + 1 : 0;
+    if (s.state !== prevState && prevState) {
+      const names = { full: "满速", regulating: "温控调节", holding: "保持", guard: "触发硬上限，回到原厂", stock: "原厂模式", bypass: "旁路供电" };
+      event(s.state === "guard" ? "guard" : "info", "state", `状态：${names[s.state] || s.state}`);
+    }
+
+    const vbat = 3600 + 600 * (s.soc / 100) + s.ibat * 0.012;
+    const row = {
+      ts: s.t, soc: Math.floor(s.soc), ibat_ma: Math.round(s.ibat), vbat_mv: Math.round(vbat),
+      power_mw: Math.round((s.ibat * vbat) / 1000), target_ma: Math.round(s.bypass ? 0 : s.target),
+      stock_ma: Math.min(13500, stepAt(STOCK, s.T.skin)),
+      batt_c: s.T.batt, conn_c: s.T.conn, chg_c: s.T.chg, skin_c: s.T.skin, scene, state: s.state,
+    };
+    s.history.push(row);
+    if (s.history.length > 1800) s.history.shift();
+  }
+
+  event("info", "start", "守护进程启动，兜底曲线已校验（演示）");
+  event("info", "charger", "检测到充电器：小米 MiPPS，走电荷泵");
+  for (let i = 0; i < 1800; i++) step();
+
+  function status() {
+    const r = s.history[s.history.length - 1];
+    const p = config.profiles[s.scene];
+    const taper = r.soc >= config.soc_taper.start ? config.soc_taper.delta_c : 0;
+    const sets = { batt: p.batt - taper, skin: p.skin, conn: p.conn, chg: p.chg };
+    const sensors = ["batt", "chg", "conn", "skin"].map((id) => ({
+      id, label: LABEL[id], c: +s.T[id].toFixed(1), set: sets[id], hard: config.hard[id],
+      rate: +rate(id).toFixed(2), pred: +(s.T[id] + rate(id) * 1.5).toFixed(1), ok: true,
+    }));
+    const lim = { batt: "电池温度", conn: "USB 接口温度", chg: "充电芯片温度", skin: "机身温度", soc: "高电量恒压阶段", max: "场景最大电流", envelope: "兜底曲线" };
+    let reason;
+    if (s.state === "guard") reason = `${lim[s.limiter]}达到硬上限，已交回原厂温控，回落 3 ℃ 后恢复`;
+    else if (s.state === "stock") reason = "原厂模式：OUC 只监控，不调节";
+    else if (s.state === "bypass") reason = "游戏中：充电器直接给手机供电，电池基本不充不放";
+    else if (s.state === "full") reason = s.limiter === "soc" ? "电量较高，进入恒压阶段，电流自然下降" : `温度有余量，按${lim[s.limiter] || "上限"}满速充电`;
+    else reason = `${lim[s.limiter]} ${sensors.find((x) => x.id === s.limiter).c} ℃，目标 ${sets[s.limiter]} ℃，按预测温度调节电流`;
+    return {
+      v: 2, ts: s.t,
+      daemon: { state: "running", pid: 4242, version: "0.2.0-demo", uptime_s: 1800 + elapsed - 1800 },
+      mode: config.mode, state: s.state, reason,
+      charger: { online: true, proto: "mipps", label: "小米 MiPPS", path: s.bypass ? "buck" : "cp", vbus_mv: s.bypass ? 9000 : 8400 + Math.round(r.ibat_ma / 25), ibus_ma: Math.round(r.ibat_ma / 2 + 300), power_mw: Math.round(r.power_mw * 1.04 + 1200) },
+      battery: { soc: r.soc, temp_c: +s.T.batt.toFixed(1), vbat_mv: r.vbat_mv, ibat_ma: r.ibat_ma, power_mw: r.power_mw, status: r.soc >= 100 ? "full" : "charging" },
+      sensors,
+      scene: { active: s.scene, screen: s.scene !== "screen_off", top_pkg: s.scene === "game" ? "com.miHoYo.Yuanshen" : "com.android.launcher3", game: s.scene === "game", cooler: config.cooler, cooler_detected: false, sconfig: 0 },
+      control: { target_ma: r.target_ma, applied_ma: r.target_ma, max_ma: p.max_ma, min_ma: 500, limiter: s.limiter, headroom_c: +s.headroom.toFixed(1), stock_level: 8, stock_ma: r.stock_ma, envelope_ma: stepAt(ENVELOPE, s.T.skin), since_change_s: s.since },
+      bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
+      guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
+      overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
+      kpm: { loaded: true, lease: false, tier: config.boost.tier_max },
+      events_seq: s.seq,
+    };
+  }
+
+  function setPath(obj, path, raw) {
+    const keys = path.split(".");
+    let o = obj;
+    for (let i = 0; i < keys.length - 1; i++) { o = o[keys[i]]; if (!o || typeof o !== "object") return "未知设置项：" + path; }
+    const k = keys[keys.length - 1];
+    if (!(k in o)) return "未知设置项：" + path;
+    const cur = o[k];
+    let v;
+    if (Array.isArray(cur)) v = raw ? raw.split(",") : [];
+    else if (typeof cur === "boolean") v = raw === "1" || raw === "true";
+    else if (typeof cur === "number") { v = Number(raw); if (!Number.isFinite(v)) return path + " 不是数字"; }
+    else v = raw;
+    const range = keys[0] === "profiles" ? LIMITS.profiles[k] : (LIMITS[keys[0]] || {})[k];
+    if (range && (v < range[0] || v > range[1])) return `${path} 超出允许范围 ${range[0]}–${range[1]}`;
+    o[k] = v;
+    return null;
+  }
+
+  function exec(cmd) {
+    step();
+    const m = cmd.match(/ctl\s+(.*)$/);
+    const args = m ? m[1].trim().split(/\s+/).map((a) => a.replace(/^'|'$/g, "")) : [];
+    const ok = (extra) => JSON.stringify(Object.assign({ ok: true }, extra || {}));
+    switch (args[0]) {
+      case "status": return JSON.stringify(status());
+      case "history": {
+        const n = Math.min(1800, Number(args[1]) || 1800);
+        const cols = ["ts", "soc", "ibat_ma", "vbat_mv", "power_mw", "target_ma", "stock_ma", "batt_c", "conn_c", "chg_c", "skin_c", "scene", "state"];
+        return cols.join(",") + "\n" + s.history.slice(-n).map((r) => cols.map((c) => (typeof r[c] === "number" && c.endsWith("_c") ? r[c].toFixed(1) : r[c])).join(",")).join("\n");
+      }
+      case "events": return JSON.stringify(s.events.slice(-(Number(args[1]) || 200)));
+      case "config":
+        if (args[1] === "get") return ok({ config, limits: LIMITS, defaults: DEFAULTS });
+        if (args[1] === "reset") { Object.assign(config, JSON.parse(JSON.stringify(DEFAULTS))); event("info", "config", "参数已恢复默认"); return ok({ config }); }
+        if (args[1] === "set") {
+          for (const pair of args.slice(2)) {
+            const i = pair.indexOf("=");
+            const err = i < 0 ? "格式错误：" + pair : setPath(config, pair.slice(0, i), pair.slice(i + 1));
+            if (err) return JSON.stringify({ ok: false, error: err });
+          }
+          event("info", "config", "参数已保存");
+          return ok({ config });
+        }
+        break;
+      case "mode": config.mode = args[1]; event("info", "mode", "工作模式：" + args[1]); return ok();
+      case "cooler": config.cooler = args[1]; return ok();
+      case "bypass": config.bypass.enabled = args[1] === "on"; return ok();
+      case "envelope": return ok({ sensor: "机身温度（VIRTUAL-SENSOR0）", scene_file: "thermal-normal.conf", stock: STOCK, ouc: ENVELOPE, demo: true });
+      case "restore": config.mode = "stock"; event("warn", "restore", "已恢复原厂：撤销覆盖配置，停止调节"); return ok({ msg: "已恢复原厂" });
+      case "diag": return ok({ path: "/sdcard/Download/ouc-diag-demo.txt" });
+    }
+    return JSON.stringify({ ok: false, error: "演示模式不支持：" + args.join(" ") });
+  }
+
+  window.OucMock = { exec: (cmd) => new Promise((res) => setTimeout(() => res(exec(cmd)), 40)) };
+})();

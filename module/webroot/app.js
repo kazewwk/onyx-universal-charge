@@ -1,251 +1,792 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// OUC 0.2 WebUI. Talks to `oucd ctl …` through KernelSU's ksu.exec; falls back
+// to a simulated backend (mock.js) when opened in a normal browser.
 "use strict";
 
+const MOD = "/data/adb/modules/ouc";
+const OUCD = MOD + "/bin/oucd";
+const OUC_CTL = "/system/bin/sh " + MOD + "/bin/ouc-ctl.sh";
 const $ = (id) => document.getElementById(id);
-const ctl = "/system/bin/sh /data/adb/modules/ouc/bin/ouc-ctl.sh";
-const commands = {
-  status: ctl + " status",
-  enable: ctl + " enable",
-  disable: ctl + " disable",
-  pdOn: ctl + " set pd 1",
-  pdOff: ctl + " set pd 0",
-  qc2On: ctl + " set qc2 1",
-  qc2Off: ctl + " set qc2 0",
-  qc3On: ctl + " set qc3 1",
-  qc3Off: ctl + " set qc3 0",
-  tierFull: ctl + " set tier 2",
-  tierMid: ctl + " set tier 1",
-  persistOn: ctl + " persist 1",
-  persistOff: ctl + " persist 0",
-  capNone: ctl + " cap none",
-  restore: ctl + " restore",
-  log: ctl + " log",
+const SENSOR_ORDER = ["batt", "chg", "conn", "skin"];
+const SENSOR_NAME = { batt: "电池", chg: "充电芯片", conn: "USB 接口", skin: "机身" };
+const SERIES_VAR = { batt: "--s1", chg: "--s2", conn: "--s3", skin: "--s4" };
+const SCENE_NAME = { screen_off: "息屏", screen_on: "亮屏", game: "游戏", cooler: "散热器" };
+const LIMITER_NAME = { batt: "电池温度", chg: "充电芯片温度", conn: "USB 接口温度", skin: "机身温度", soc: "高电量恒压", max: "场景最大电流", envelope: "兜底曲线", none: "" };
+const STATE = {
+  full: { cls: "good", icon: "i-check", text: "满速" },
+  regulating: { cls: "warning", icon: "i-thermo", text: "温控调节" },
+  holding: { cls: "accent", icon: "i-thermo", text: "保持" },
+  bypass: { cls: "accent", icon: "i-bypass", text: "旁路供电" },
+  guard: { cls: "critical", icon: "i-shield", text: "硬上限保护" },
+  fallback: { cls: "serious", icon: "i-alert", text: "保守模式" },
+  stock: { cls: "", icon: "i-pause", text: "原厂模式" },
+  disabled: { cls: "", icon: "i-pause", text: "模块已停用" },
+  idle: { cls: "", icon: "i-plug", text: "未充电" },
+  stopped: { cls: "serious", icon: "i-alert", text: "守护进程未运行" },
+};
+const MODE_DESC = {
+  smart: "按场景目标温度闭环调节：温度有余量就尽量快，接近目标提前减流。",
+  balanced: "所有目标温度降低 2 ℃。更凉、略慢，适合夏天或长时间插电。",
+  stock: "OUC 不调节：撤掉兜底曲线和限流投票，充电完全按原厂。监控数据照常显示。",
 };
 
+const app = {
+  backend: null,
+  demo: false,
+  status: null,
+  rows: [],
+  cfg: null,
+  draft: null,
+  limits: null,
+  defaults: null,
+  envelope: null,
+  events: [],
+  eventsSeq: -1,
+  tab: "overview",
+  win: 300,
+  prof: "screen_on",
+  evFilter: "all",
+  charts: {},
+  busy: false,
+};
+
+/* ---------- backend ---------- */
+
 let callbackId = 0;
-let polling = false;
-let updating = false;
-let generation = 0;
-let latest = null;
-let logUrl;
-let configKey;
-
-function run(command) {
+function ksuExec(command) {
   return new Promise((resolve, reject) => {
-    if (!window.ksu || typeof window.ksu.exec !== "function") {
-      reject(new Error("请从 KernelSU 模块页面打开 WebUI"));
-      return;
-    }
-
     const name = "__oucReply" + ++callbackId;
-    const timer = setTimeout(() => {
-      delete window[name];
-      reject(new Error("等待设备响应超时"));
-    }, 15000);
-
+    const timer = setTimeout(() => { delete window[name]; reject(new Error("等待设备响应超时")); }, 15000);
     window[name] = (errno, stdout, stderr) => {
       clearTimeout(timer);
       delete window[name];
-      if (errno === 0) {
-        resolve(stdout);
-      } else {
-        reject(new Error((stderr || "").trim() || "命令失败（" + errno + "）"));
+      if (errno === 0) resolve(stdout);
+      else {
+        const err = new Error((stderr || "").trim() || "命令失败（" + errno + "）");
+        err.stdout = stdout;
+        reject(err);
       }
     };
-
-    try {
-      window.ksu.exec(command, "{}", name);
-    } catch (error) {
-      clearTimeout(timer);
-      delete window[name];
-      reject(error);
-    }
+    try { window.ksu.exec(command, "{}", name); } catch (e) { clearTimeout(timer); delete window[name]; reject(e); }
   });
 }
 
-function unit(value, scale, digits, suffix) {
-  return Number.isFinite(value) ? (value / scale).toFixed(digits) + suffix : "—";
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error("无法加载 " + src));
+    document.head.appendChild(s);
+  });
 }
 
-function show(id, value) {
-  $(id).textContent = value || "—";
-}
-
-function showReadError(error) {
-  $("connection").textContent = error.message;
-  $("active").textContent = "状态未知";
-  $("active").classList.remove("engaged", "mid");
-  show("reason", "未取得最新读数");
-  $("boost").hidden = true;
-}
-
-function kernelText(kpm) {
-  if (!kpm) return "内核补丁：状态不可读";
-  if (!kpm.loaded) return "内核补丁：未加载（自动优化关闭时属正常）";
-  const parts = [kpm.sig_ok ? "签名校验通过" : "签名不符，已拒绝工作"];
-  parts.push(kpm.lease ? "正在提升" : "未提升");
-  parts.push("累计生效 " + kpm.applied + " 次");
-  return "内核补丁：已加载 · " + parts.join(" · ");
-}
-
-function paint(data, forceControls = false) {
-  latest = data;
-  const mid = data.active && data.tier === 1;
-  $("active").textContent = data.active ? (mid ? "OUC 已介入 · 中档" : "OUC 已介入 · 满档") : "原厂策略";
-  $("active").classList.toggle("engaged", data.active && !mid);
-  $("active").classList.toggle("mid", mid);
-  show("reason", data.reason);
-  $("boost").hidden = !data.active;
-  if (data.active) {
-    $("boost").textContent = "OUC 上限：输入 " + data.boost_in_ma + " mA · 电池 " + data.boost_chg_ma +
-      " mA（实际电流还受原厂温控和充电器能力限制）";
-  }
-  show("kernel", kernelText(data.kpm));
-  show("real-type", data.real_type);
-  show("thermal-level", data.wired_ctrl_limit);
-  show("input-limit", data.iin_limit);
-  show("charge-limit", data.ichg_limit);
-  show("vbus", unit(data.vbus_uv, 1e6, 2, " V"));
-  show("ibus", unit(data.ibus_ua, 1e6, 2, " A"));
-  const inputPower = Number.isFinite(data.vbus_uv) && Number.isFinite(data.ibus_ua)
-    ? data.vbus_uv * data.ibus_ua
-    : null;
-  show("power", unit(inputPower, 1e12, 1, " W"));
-  show("battery-voltage", unit(data.batt_uv, 1e6, 2, " V"));
-  let current = unit(data.batt_ua, 1e6, 2, " A");
-  if (data.batt_ua < 0) current = "充电 " + unit(-data.batt_ua, 1e6, 2, " A");
-  if (data.batt_ua > 0) current = "放电 " + current;
-  show("battery-current", current);
-  show("soc", unit(data.capacity, 1, 0, "%"));
-  show("battery-temp", unit(data.batt_temp_decic, 10, 1, " ℃"));
-  show("connector-temp", unit(data.conn_temp_millic, 1000, 1, " ℃"));
-
-  const key = [data.mode, data.pd, data.qc2, data.qc3, data.tier_max, data.persist, data.cap_in_ma].join("/");
-  if (forceControls || configKey !== key) {
-    configKey = key;
-    $("mode").checked = data.mode === "auto";
-    $("pd").checked = data.pd === 1;
-    $("qc2").checked = data.qc2 === 1;
-    $("qc3").checked = data.qc3 === 1;
-    $("tier-max").value = data.tier_max === 1 ? "1" : "2";
-    $("persist").checked = data.persist === 1;
-    $("cap-enabled").checked = Number.isInteger(data.cap_in_ma);
-    $("cap").value = data.cap_in_ma ?? 2000;
-    $("cap").disabled = !$("cap-enabled").checked;
-    updateCapLabel();
-  }
-  $("controls").disabled = updating;
-  $("connection").textContent = data.usb_online === 1 ? "有线充电器已连接"
-    : data.usb_online === 0 ? "有线充电器未连接" : "USB 连接状态未知";
-}
-
-async function refresh() {
-  if (polling || updating) return;
-  polling = true;
-  const revision = generation;
-  try {
-    const data = JSON.parse(await run(commands.status));
-    if (revision === generation) paint(data);
-  } catch (error) {
-    if (revision === generation) showReadError(error);
-  } finally {
-    polling = false;
-  }
-}
-
-function message(text, error = false) {
-  $("message").hidden = !text;
-  $("message").textContent = text;
-  $("message").classList.toggle("error", error);
-}
-
-async function change(command, success) {
-  if (updating) return;
-  updating = true;
-  ++generation;
-  $("controls").disabled = true;
-  message("正在更新…");
-
-  try {
-    await run(command);
-    message(success);
-  } catch (error) {
-    message(error.message, true);
-  }
-  try {
-    paint(JSON.parse(await run(commands.status)), true);
-  } catch (error) {
-    if (latest) paint(latest, true);
-    showReadError(error);
-  } finally {
-    updating = false;
-    $("controls").disabled = !latest;
-  }
-}
-
-function updateCapLabel() {
-  $("cap-value").textContent = $("cap-enabled").checked ? $("cap").value + " mA" : "未设置";
-}
-
-function changeCap() {
-  if (!$("cap-enabled").checked) {
-    change(commands.capNone, "已清除输入电流上限");
+async function initBackend() {
+  if (window.ksu && typeof window.ksu.exec === "function") {
+    app.backend = ksuExec;
     return;
   }
-  const cap = Number($("cap").value);
-  if (Number.isInteger(cap) && cap >= 500 && cap <= 2000) {
-    change(ctl + " cap " + cap, "已更新输入电流上限");
-  }
+  await loadScript("mock.js");
+  app.backend = window.OucMock.exec;
+  app.demo = true;
 }
 
-async function exportLog() {
-  if (updating) return;
-  $("export").disabled = true;
-  message("");
+function q(arg) {
+  return "'" + String(arg).replace(/'/g, "'\\''") + "'";
+}
+
+async function ctl(...args) {
+  const cmd = OUCD + " ctl " + args.map(q).join(" ");
+  let out;
   try {
-    const log = await run(commands.log);
-    if (logUrl) URL.revokeObjectURL(logUrl);
-    logUrl = URL.createObjectURL(new Blob([log], { type: "text/plain;charset=utf-8" }));
-    $("log-download").href = logUrl;
-    $("log-text").value = log;
-    $("log-panel").hidden = false;
-    $("log-panel").scrollIntoView({ block: "nearest" });
-    if (!log) message("暂无日志");
-  } catch (error) {
-    message(error.message, true);
-  } finally {
-    $("export").disabled = false;
+    out = await app.backend(cmd);
+  } catch (e) {
+    let msg = null;
+    if (e.stdout) { try { msg = JSON.parse(e.stdout).error || null; } catch (_) { /* not JSON */ } }
+    throw msg ? new Error(msg) : e;
+  }
+  if (args[0] === "history") return out;
+  const j = JSON.parse(out);
+  if (j && j.ok === false) throw new Error(j.error || "命令失败");
+  return j;
+}
+
+/* ---------- helpers ---------- */
+
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+function amps(ma, digits) {
+  if (!Number.isFinite(ma)) return "—";
+  const a = ma / 1000;
+  return a.toFixed(digits !== undefined ? digits : Math.abs(a) < 10 ? 2 : 1) + " A";
+}
+function deg(c, digits = 1) { return Number.isFinite(c) ? c.toFixed(digits) + " ℃" : "—"; }
+function setText(id, text) { const el = $(id); if (el) el.textContent = text === undefined || text === null || text === "" ? "—" : text; }
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function icon(id) { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#" + id); s.appendChild(u); return s; }
+function deepCopy(o) { return JSON.parse(JSON.stringify(o)); }
+function getPath(o, path) { return path.split(".").reduce((a, k) => (a == null ? a : a[k]), o); }
+function setPath(o, path, v) { const ks = path.split("."); const last = ks.pop(); const t = ks.reduce((a, k) => a[k], o); t[last] = v; }
+
+let toastTimer;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+function banner(kind, msg, action) {
+  const b = $("banner");
+  const key = kind + "|" + msg + "|" + (action ? action.label : "");
+  if (b.dataset.key === key) return; // polled every second; keep the button stable
+  b.dataset.key = key;
+  if (!msg) { b.hidden = true; return; }
+  b.className = "banner " + kind;
+  b.textContent = "";
+  b.appendChild(icon(kind === "error" ? "i-alert" : "i-info"));
+  b.appendChild(el("span", "", msg));
+  if (action) {
+    const btn = el("button", "btn small", action.label);
+    btn.addEventListener("click", () => { btn.disabled = true; action.run().finally(() => { btn.disabled = false; }); });
+    b.appendChild(btn);
+  }
+  b.hidden = false;
+}
+
+// Two-tap confirmation for destructive buttons (WebView confirm() is unreliable).
+function armed(btn, label, action) {
+  const original = btn.textContent;
+  btn.addEventListener("click", async () => {
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.textContent = label;
+      setTimeout(() => { btn.dataset.armed = ""; btn.textContent = original; }, 4000);
+      return;
+    }
+    btn.dataset.armed = "";
+    btn.textContent = original;
+    await action();
+  });
+}
+
+/* ---------- history ---------- */
+
+function rowFromStatus(s) {
+  const by = {};
+  for (const x of s.sensors || []) by[x.id] = x.ok ? x.c : NaN;
+  const b = s.battery || {}, c = s.control || {};
+  return {
+    t: s.ts,
+    ibat: Number.isFinite(b.ibat_ma) ? b.ibat_ma / 1000 : NaN,
+    target: Number.isFinite(c.target_ma) && s.state !== "idle" ? c.target_ma / 1000 : NaN,
+    stock: Number.isFinite(c.stock_ma) ? c.stock_ma / 1000 : NaN,
+    power: Number.isFinite(b.power_mw) ? b.power_mw / 1000 : NaN,
+    batt: by.batt, chg: by.chg, conn: by.conn, skin: by.skin,
+    soc: b.soc, state: s.state, scene: s.scene && s.scene.active,
+  };
+}
+
+function parseHistory(csv) {
+  const lines = csv.trim().split(/\r?\n/);
+  if (lines.length < 2) return [];
+  const head = lines[0].split(",");
+  const idx = (k) => head.indexOf(k);
+  const num = (a, k) => { const i = idx(k); return i < 0 || a[i] === "" ? NaN : Number(a[i]); };
+  const out = [];
+  for (let i = 1; i < lines.length; i++) {
+    const a = lines[i].split(",");
+    out.push({
+      t: num(a, "ts"), ibat: num(a, "ibat_ma") / 1000, target: num(a, "target_ma") / 1000,
+      stock: num(a, "stock_ma") / 1000, power: num(a, "power_mw") / 1000,
+      batt: num(a, "batt_c"), chg: num(a, "chg_c"), conn: num(a, "conn_c"), skin: num(a, "skin_c"),
+      soc: num(a, "soc"), state: a[idx("state")], scene: a[idx("scene")],
+    });
+  }
+  return out.filter((r) => Number.isFinite(r.t));
+}
+
+function pushRow(r) {
+  const last = app.rows[app.rows.length - 1];
+  if (last && r.t <= last.t) return;
+  app.rows.push(r);
+  if (app.rows.length > 1800) app.rows.splice(0, app.rows.length - 1800);
+}
+
+function decimate(rows, win) {
+  const stride = win > 900 ? 3 : win > 300 ? 2 : 1;
+  if (stride === 1) return rows;
+  return rows.filter((_, i) => i % stride === 0 || i === rows.length - 1);
+}
+
+/* ---------- overview ---------- */
+
+function paintOverview(s) {
+  const b = s.battery || {}, ch = s.charger || {}, c = s.control || {};
+  const online = ch.online;
+  const charging = online && Number.isFinite(b.ibat_ma) && b.ibat_ma > 0;
+  setText("h-power", charging ? (b.power_mw / 1000).toFixed(1) : "0");
+  const sub = [];
+  if (Number.isFinite(b.ibat_ma)) sub.push("电池 " + amps(b.ibat_ma));
+  if (Number.isFinite(b.vbat_mv)) sub.push((b.vbat_mv / 1000).toFixed(2) + " V");
+  if (online && Number.isFinite(ch.vbus_mv)) sub.push("输入 " + (ch.vbus_mv / 1000).toFixed(1) + " V / " + amps(ch.ibus_ma));
+  setText("h-sub", sub.join(" · "));
+  setText("h-proto", online ? ch.label || ch.proto : "未接充电器");
+  const pathName = { cp: "电荷泵", buck: "Buck", none: "—" }[ch.path] || "—";
+  const pathEl = $("h-path");
+  pathEl.hidden = !online;
+  pathEl.textContent = pathName;
+  $("h-proto").className = "chip" + (online ? " accent" : "");
+  const soc = Number.isFinite(b.soc) ? b.soc : 0;
+  setText("h-soc", Number.isFinite(b.soc) ? String(b.soc) : "—");
+  $("ring-bar").setAttribute("stroke-dashoffset", (263.9 * (1 - soc / 100)).toFixed(1));
+  setText("h-status", { charging: "充电中", full: "已充满", discharging: "放电中", not_charging: "未充电" }[b.status] || (online ? "已连接" : "未充电"));
+
+  const key = s.daemon && s.daemon.state === "stopped" ? "stopped" : s.state;
+  const st = STATE[key] || { cls: "", icon: "i-info", text: s.state || "—" };
+  const chip = $("s-chip");
+  chip.className = "chip " + st.cls;
+  chip.querySelector("use").setAttribute("href", "#" + st.icon);
+  chip.querySelector("span").textContent = st.text;
+  const lim = LIMITER_NAME[c.limiter] || "";
+  const limText = lim && ["regulating", "holding", "full", "guard"].includes(s.state)
+    ? "限制因素：" + lim + (Number.isFinite(c.headroom_c) && s.state !== "guard" && c.limiter !== "soc" && c.limiter !== "max" && c.limiter !== "envelope" ? " · 余量 " + c.headroom_c.toFixed(1) + " ℃" : "")
+    : "";
+  setText("s-limiter", limText || " ");
+  setText("s-reason", s.reason);
+
+  const scale = Math.max(1000, c.max_ma || 0, c.stock_ma || 0, b.ibat_ma || 0, c.target_ma || 0);
+  const pct = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(100, (v / scale) * 100)) : 0) + "%";
+  const showTarget = online && s.state !== "idle" && s.state !== "stock" && s.state !== "disabled";
+  $("m-fill").style.width = showTarget ? pct(c.target_ma) : "0%";
+  $("m-actual").style.left = pct(Math.max(0, b.ibat_ma || 0));
+  $("m-stock").style.left = pct(c.stock_ma);
+  $("m-stock").hidden = !Number.isFinite(c.stock_ma);
+  setText("m-target", showTarget ? amps(c.target_ma) : "不限制");
+  setText("m-actual-v", amps(b.ibat_ma));
+  setText("m-stock-v", amps(c.stock_ma));
+
+  paintTiles(s);
+
+  const sc = s.scene || {};
+  for (const btn of $("scene-seg").children) {
+    const on = btn.dataset.scene === sc.active;
+    btn.classList.toggle("on", on);
+    btn.textContent = "";
+    if (on) btn.appendChild(el("span", "dot"));
+    btn.appendChild(document.createTextNode(SCENE_NAME[btn.dataset.scene]));
+  }
+  setText("sc-pkg", sc.top_pkg || "—");
+  const coolerVal = app.cfg ? app.cfg.cooler : sc.cooler;
+  for (const btn of $("cooler-seg").children) btn.classList.toggle("on", btn.dataset.cooler === coolerVal);
+
+  const bp = s.bypass || {};
+  const tog = $("bp-toggle");
+  tog.disabled = !bp.supported || app.busy;
+  if (document.activeElement !== tog) tog.checked = !!bp.enabled;
+  setText("bp-desc", bp.supported ? bp.reason : "本机驱动不支持");
+  setText("bp-state", bp.active ? "旁路中 · 电池 " + amps(b.ibat_ma) : bp.enabled ? "待命（条件未满足）" : "未启用");
+}
+
+function paintTiles(s) {
+  const host = $("temps");
+  const lim = s.control && s.control.limiter;
+  const sensors = SENSOR_ORDER.map((id) => (s.sensors || []).find((x) => x.id === id) || { id, label: SENSOR_NAME[id], ok: false });
+  if (host.children.length !== sensors.length) {
+    host.textContent = "";
+    for (const x of sensors) {
+      const t = el("div", "card tile");
+      t.dataset.id = x.id;
+      t.innerHTML = `<div class="tile-head"><span class="t-name"></span><span class="tag" hidden>限制中</span></div>
+        <div class="tile-value num"><span class="t-val">—</span><small>℃</small></div>
+        <div class="zone-wrap"><div class="zone"><i class="z-ok"></i><i class="z-warn"></i><i class="z-hot"></i></div><div class="zone-mark"></div></div>
+        <div class="tile-meta num"><span class="t-set"></span><span class="t-rate"></span></div>`;
+      host.appendChild(t);
+    }
+  }
+  sensors.forEach((x, i) => {
+    const t = host.children[i];
+    t.querySelector(".t-name").textContent = x.label || SENSOR_NAME[x.id];
+    const limiting = lim === x.id && ["regulating", "holding", "guard"].includes(s.state);
+    t.classList.toggle("limiting", limiting);
+    t.querySelector(".tag").hidden = !limiting;
+    t.querySelector(".t-val").textContent = x.ok && Number.isFinite(x.c) ? x.c.toFixed(1) : "—";
+    t.querySelector(".t-set").textContent = Number.isFinite(x.set) ? "目标 " + x.set + " ℃ · 上限 " + x.hard + " ℃" : "";
+    const r = x.rate;
+    t.querySelector(".t-rate").textContent = Number.isFinite(r) && x.ok ? (r > 0.05 ? "↑ " : r < -0.05 ? "↓ " : "→ ") + Math.abs(r).toFixed(1) + " ℃/分" : "";
+    paintZone(t, x);
+  });
+}
+
+function zoneScale(x) {
+  const hi = (x.hard || 50) + 4;
+  const lo = Math.min(25, (x.set || 30) - 12);
+  return { lo, hi };
+}
+
+function paintZone(container, x) {
+  const { lo, hi } = zoneScale(x);
+  const pos = (v) => Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100));
+  const ok = container.querySelector(".z-ok"), warn = container.querySelector(".z-warn"), hot = container.querySelector(".z-hot");
+  const pSet = pos(x.set), pHard = pos(x.hard);
+  ok.style.width = pSet + "%";
+  warn.style.left = pSet + "%";
+  warn.style.width = Math.max(0, pHard - pSet) + "%";
+  hot.style.left = pHard + "%";
+  hot.style.width = 100 - pHard + "%";
+  const m = container.querySelector(".zone-mark");
+  m.hidden = !(x.ok && Number.isFinite(x.c));
+  m.style.left = pos(x.c) + "%";
+}
+
+/* ---------- charts ---------- */
+
+function legend(host, items) {
+  host.textContent = "";
+  for (const it of items) {
+    const s = el("span");
+    const i = el("i", it.dash ? "dash" : it.ref ? "ref" : "");
+    if (it.color) { i.style.background = it.color; i.style.color = it.color; }
+    s.appendChild(i);
+    s.appendChild(document.createTextNode(it.label));
+    host.appendChild(s);
   }
 }
 
-$("mode").addEventListener("change", (event) => {
-  const enabled = event.target.checked;
-  change(enabled ? commands.enable : commands.disable, enabled ? "已开启自动优化" : "已关闭自动优化");
-});
-$("pd").addEventListener("change", (event) => {
-  change(event.target.checked ? commands.pdOn : commands.pdOff, "已更新 PD 设置");
-});
-$("qc2").addEventListener("change", (event) => {
-  change(event.target.checked ? commands.qc2On : commands.qc2Off, "已更新 QC2 设置");
-});
-$("qc3").addEventListener("change", (event) => {
-  change(event.target.checked ? commands.qc3On : commands.qc3Off, "已更新 QC3 设置");
-});
-$("tier-max").addEventListener("change", (event) => {
-  const mid = event.target.value === "1";
-  change(mid ? commands.tierMid : commands.tierFull, mid ? "最高档位：中档" : "最高档位：满档");
-});
-$("persist").addEventListener("change", (event) => {
-  change(event.target.checked ? commands.persistOn : commands.persistOff, "已更新开机设置");
-});
-$("cap-enabled").addEventListener("change", changeCap);
-$("cap").addEventListener("input", updateCapLabel);
-$("cap").addEventListener("change", changeCap);
-$("restore").addEventListener("click", () => change(commands.restore, "已恢复原厂配置"));
-$("export").addEventListener("click", exportLog);
-$("log-select").addEventListener("click", () => {
-  $("log-text").focus();
-  $("log-text").select();
-});
+function initCharts() {
+  const { LineChart, StepChart } = window.OucCharts;
+  const colors = () => ({ s1: css("--s1"), s2: css("--s2"), s3: css("--s3"), s4: css("--s4") });
+  const c = colors();
+  app.charts.spark = new LineChart($("spark"), {
+    series: [{ key: "power", label: "电池功率", color: c.s1 }], unit: "W", digits: 1, height: 64, compact: true, yMin: 0, yPad: 2,
+  });
+  const curSeries = [
+    { key: "ibat", label: "实际", color: c.s1 },
+    { key: "target", label: "OUC 允许", color: c.s2, dash: "6 4" },
+    { key: "stock", label: "原厂（估）", color: c.s3, dash: "2 4" },
+  ];
+  app.charts.current = new LineChart($("c-current"), { series: curSeries, unit: "A", digits: 2, height: 190, yMin: 0, yPad: 1 });
+  legend($("lg-current"), curSeries.map((s) => ({ label: s.label, color: s.color, dash: !!s.dash })));
+  const tSeries = SENSOR_ORDER.map((id) => ({ key: id, label: SENSOR_NAME[id], color: css(SERIES_VAR[id]) }));
+  app.charts.temp = new LineChart($("c-temp"), {
+    series: tSeries, unit: "℃", digits: 1, height: 210, yPad: 4,
+    refs: () => {
+      const s = app.status;
+      if (!s) return [];
+      const lim = s.control && s.control.limiter;
+      const x = (s.sensors || []).find((y) => y.id === lim) || (s.sensors || []).find((y) => y.id === "batt");
+      return x && Number.isFinite(x.set) ? [{ y: x.set, label: x.label + "目标 " + x.set + " ℃" }] : [];
+    },
+  });
+  legend($("lg-temp"), tSeries.map((s) => ({ label: s.label, color: s.color })).concat([{ label: "限制因素的目标温度", ref: true }]));
+  app.charts.env = new StepChart($("c-env"), { height: 200, xMin: 30, xMax: 50 });
+  legend($("lg-env"), [{ label: "OUC 兜底", color: c.s1 }, { label: "原厂", color: c.s2, dash: true }]);
+}
 
-refresh();
-setInterval(refresh, 2000);
+function paintCharts() {
+  if (!app.charts.current) return;
+  const rows = decimate(app.rows, app.win);
+  app.charts.current.setData(rows, app.win);
+  app.charts.temp.setData(rows, app.win);
+  const s = app.status;
+  if (s) {
+    const lim = s.control && s.control.limiter;
+    const x = (s.sensors || []).find((y) => y.id === lim);
+    setText("temp-note", x && ["regulating", "holding", "guard"].includes(s.state) ? "当前由" + x.label + "温度限制电流。" : "当前没有温度在限制电流。");
+    paintTargets(s);
+  }
+  paintEnvelope();
+  paintTable();
+}
+
+function paintEnvelope() {
+  const e = app.envelope;
+  if (!e) { app.charts.env.setData([], null); return; }
+  setText("env-file", (e.scene_file || "") + (e.demo ? " · 演示数据" : ""));
+  const skin = app.status && (app.status.sensors || []).find((x) => x.id === "skin");
+  app.charts.env.setData(
+    [{ label: "OUC 兜底", color: css("--s1"), points: e.ouc || [] }, { label: "原厂", color: css("--s2"), dash: "6 4", points: e.stock || [] }],
+    skin && skin.ok ? { x: skin.c, label: "机身 " + skin.c.toFixed(1) + " ℃" } : null,
+  );
+}
+
+function paintTargets(s) {
+  setText("tg-scene", SCENE_NAME[s.scene && s.scene.active] || "");
+  const host = $("target-bars");
+  const sensors = SENSOR_ORDER.map((id) => (s.sensors || []).find((x) => x.id === id)).filter(Boolean);
+  if (host.children.length !== sensors.length) {
+    host.textContent = "";
+    for (let i = 0; i < sensors.length; i++) {
+      const r = el("div", "bar-row");
+      r.innerHTML = `<div class="bar-head"><span class="b-name"></span><b class="b-val num"></b></div>
+        <div class="zone-wrap"><div class="zone"><i class="z-ok"></i><i class="z-warn"></i><i class="z-hot"></i></div><div class="zone-mark"></div></div>
+        <div class="bar-scale"><span class="b-set"></span><span class="b-hard"></span></div>`;
+      host.appendChild(r);
+    }
+  }
+  sensors.forEach((x, i) => {
+    const r = host.children[i];
+    const { lo, hi } = zoneScale(x);
+    r.querySelector(".b-name").textContent = x.label;
+    r.querySelector(".b-val").textContent = (x.ok ? x.c.toFixed(1) : "—") + " / " + x.set + " ℃";
+    r.querySelector(".b-set").textContent = "目标 " + x.set + "°";
+    r.querySelector(".b-hard").textContent = "上限 " + x.hard + "°";
+    const at = (v) => Math.max(8, Math.min(92, ((v - lo) / (hi - lo)) * 100)) + "%";
+    r.querySelector(".b-set").style.left = at(x.set);
+    r.querySelector(".b-hard").style.left = at(x.hard);
+    paintZone(r, x);
+  });
+}
+
+function paintTable() {
+  const tbl = $("tbl");
+  if (!tbl.closest("details").open) return;
+  const cols = [["时间", (r) => new Date(r.t * 1000).toTimeString().slice(0, 8)], ["功率 W", (r) => fmt(r.power, 1)], ["电流 A", (r) => fmt(r.ibat, 2)], ["允许 A", (r) => fmt(r.target, 2)],
+    ["电池", (r) => fmt(r.batt, 1)], ["芯片", (r) => fmt(r.chg, 1)], ["接口", (r) => fmt(r.conn, 1)], ["机身", (r) => fmt(r.skin, 1)]];
+  tbl.tHead.innerHTML = "<tr>" + cols.map((c) => `<th>${c[0]}</th>`).join("") + "</tr>";
+  tbl.tBodies[0].innerHTML = app.rows.slice(-20).reverse().map((r) => "<tr>" + cols.map((c) => `<td>${c[1](r)}</td>`).join("") + "</tr>").join("");
+}
+function fmt(v, d) { return Number.isFinite(v) ? v.toFixed(d) : "—"; }
+
+/* ---------- policy ---------- */
+
+const PROFILE_FIELDS = [
+  { k: "batt", label: "电池目标", unit: "℃", step: 0.5, hint: "锂电池长期在 45 ℃ 以上充电会加速老化；驱动在 48 ℃ 以上自动降流。" },
+  { k: "skin", label: "机身目标", unit: "℃", step: 0.5, hint: "机身表面估算温度（与 mi_thermald 同一个值），决定手持是否烫手。" },
+  { k: "conn", label: "USB 接口目标", unit: "℃", step: 0.5, hint: "接口过热多半是线材或接触不良；驱动在 60–65 ℃ 会直接断开充电。" },
+  { k: "chg", label: "充电芯片目标", unit: "℃", step: 0.5, hint: "充电芯片附近的板温。" },
+  { k: "max_ma", label: "最大电流", unit: "A", step: 500, scale: 1000, hint: "该场景 OUC 允许的最大电池电流；实际还受充电器和驱动限制。" },
+];
+
+function slider(path, def) {
+  const range = def.range;
+  const wrap = el("div", "field");
+  const val = getPath(app.draft, path);
+  const saved = getPath(app.cfg, path);
+  const scale = def.scale || 1;
+  const show = (v) => (scale === 1 ? Number(v).toFixed(def.step < 1 ? 1 : 0) : (v / scale).toFixed(1)) + " " + def.unit;
+  wrap.innerHTML = `<div class="field-head"><label></label><output class="num"></output></div>
+    <input type="range"><div class="range-ends"><span></span><span></span></div>${def.hint ? '<div class="hint"></div>' : ""}`;
+  wrap.querySelector("label").textContent = def.label;
+  const out = wrap.querySelector("output");
+  const input = wrap.querySelector("input");
+  input.min = range[0]; input.max = range[1]; input.step = def.step; input.value = val;
+  input.setAttribute("aria-label", def.label);
+  const ends = wrap.querySelectorAll(".range-ends span");
+  ends[0].textContent = show(range[0]);
+  ends[1].textContent = show(range[1]);
+  if (def.hint) wrap.querySelector(".hint").textContent = def.hint;
+  const sync = () => {
+    out.textContent = show(input.value);
+    out.classList.toggle("changed", Number(input.value) !== saved);
+  };
+  input.addEventListener("input", () => { setPath(app.draft, path, Number(input.value)); sync(); updateSaveBar(); });
+  sync();
+  return wrap;
+}
+
+function renderPolicy() {
+  if (!app.cfg) return;
+  const d = app.draft, L = app.limits;
+  for (const b of $("mode-seg").children) b.classList.toggle("on", b.dataset.mode === app.cfg.mode);
+  setText("mode-desc", MODE_DESC[app.cfg.mode]);
+  for (const b of $("prof-seg").children) b.classList.toggle("on", b.dataset.prof === app.prof);
+
+  const pf = $("prof-fields");
+  pf.textContent = "";
+  for (const f of PROFILE_FIELDS) pf.appendChild(slider(`profiles.${app.prof}.${f.k}`, Object.assign({ range: L.profiles[f.k] }, f)));
+
+  const hf = $("hard-fields");
+  hf.textContent = "";
+  for (const id of SENSOR_ORDER) hf.appendChild(slider(`hard.${id}`, { label: SENSOR_NAME[id], unit: "℃", step: 0.5, range: L.hard[id] }));
+
+  const tf = $("taper-fields");
+  tf.textContent = "";
+  tf.appendChild(slider("soc_taper.start", { label: "从电量", unit: "%", step: 1, range: L.soc_taper.start }));
+  tf.appendChild(slider("soc_taper.delta_c", { label: "电池目标再降", unit: "℃", step: 0.5, range: L.soc_taper.delta_c }));
+
+  const bf = $("bypass-fields");
+  bf.textContent = "";
+  bf.appendChild(slider("bypass.soc_min", { label: "最低电量", unit: "%", step: 1, range: L.bypass.soc_min, hint: "电量低于此值时照常充电，不旁路。" }));
+  for (const box of document.querySelectorAll("#view-policy input[type=checkbox][data-key]")) box.checked = !!getPath(d, box.dataset.key);
+
+  renderApps();
+  updateSaveBar();
+}
+
+function renderApps() {
+  const host = $("apps");
+  host.textContent = "";
+  const list = app.draft.game_apps || [];
+  if (!list.length) host.appendChild(el("span", "muted small", "列表为空"));
+  list.forEach((pkg, i) => {
+    const c = el("span", "app-chip");
+    c.appendChild(el("span", "", pkg));
+    const x = el("button");
+    x.setAttribute("aria-label", "移除 " + pkg);
+    x.appendChild(icon("i-x"));
+    x.querySelector("svg").style.cssText = "width:14px;height:14px";
+    x.addEventListener("click", () => { app.draft.game_apps.splice(i, 1); renderApps(); updateSaveBar(); });
+    c.appendChild(x);
+    host.appendChild(c);
+  });
+}
+
+const PKG_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
+function addApp(pkg) {
+  pkg = (pkg || "").trim();
+  if (!PKG_RE.test(pkg)) { toast("包名格式不对"); return false; }
+  if (app.draft.game_apps.includes(pkg)) { toast("已在列表里"); return false; }
+  if (app.draft.game_apps.length >= 64) { toast("最多 64 个"); return false; }
+  app.draft.game_apps.push(pkg);
+  renderApps();
+  updateSaveBar();
+  return true;
+}
+
+function changes() {
+  const out = [];
+  const walk = (a, b, prefix) => {
+    for (const k of Object.keys(a)) {
+      const p = prefix ? prefix + "." + k : k;
+      if (["v", "mode", "cooler"].includes(p)) continue;
+      const va = a[k], vb = b ? b[k] : undefined;
+      if (Array.isArray(va)) { if (JSON.stringify(va) !== JSON.stringify(vb)) out.push([p, va.join(",")]); }
+      else if (va && typeof va === "object") walk(va, vb, p);
+      else if (va !== vb) out.push([p, typeof va === "boolean" ? (va ? "1" : "0") : String(va)]);
+    }
+  };
+  if (app.draft && app.cfg) walk(app.draft, app.cfg, "");
+  return out;
+}
+
+function updateSaveBar() {
+  const n = changes().length;
+  $("save-bar").hidden = n === 0;
+  setText("save-count", n + " 项未保存");
+}
+
+async function save() {
+  const ch = changes();
+  if (!ch.length) return;
+  $("btn-save").disabled = true;
+  try {
+    const r = await ctl("config", "set", ...ch.map(([k, v]) => k + "=" + v));
+    app.cfg = r.config;
+    app.draft = deepCopy(r.config);
+    renderPolicy();
+    toast("已保存，下一轮控制即生效");
+  } catch (e) {
+    toast("保存失败：" + e.message);
+  } finally {
+    $("btn-save").disabled = false;
+  }
+}
+
+async function loadConfig() {
+  const r = await ctl("config", "get");
+  app.cfg = r.config;
+  app.limits = r.limits;
+  app.defaults = r.defaults;
+  if (!app.draft || !changes().length) app.draft = deepCopy(r.config);
+  renderPolicy();
+}
+
+async function command(label, ...args) {
+  if (app.busy) return;
+  app.busy = true;
+  try {
+    await ctl(...args);
+    toast(label);
+    await Promise.all([loadConfig(), poll()]);
+  } catch (e) {
+    toast("失败：" + e.message);
+  } finally {
+    app.busy = false;
+  }
+}
+
+// The supervisor detaches itself (new session, root cgroup), so clearing the
+// manager from recents does not take it down.
+async function startDaemon() {
+  if (app.demo) { toast("演示模式：不执行"); return; }
+  try {
+    await app.backend("/system/bin/sh " + MOD + "/bin/oucd-supervisor.sh </dev/null >/dev/null 2>&1 &");
+    toast("已启动，几秒后刷新状态");
+  } catch (e) {
+    toast("启动失败：" + e.message);
+  }
+}
+
+/* ---------- boost (v0.1 shell control) ---------- */
+
+async function shellCtl(args, label) {
+  if (app.demo) { toast("演示模式：不执行 " + args); return; }
+  try {
+    await app.backend(OUC_CTL + " " + args);
+    toast(label);
+    poll();
+  } catch (e) {
+    toast("失败：" + e.message);
+  }
+}
+
+function paintBoost(s) {
+  const k = s.kpm;
+  const box = $("boost-enable");
+  if (document.activeElement !== box) box.checked = !!(k && k.loaded);
+  setText("boost-desc", !k ? "未开启" : k.loaded ? "内核补丁已加载" + (k.lease ? " · 正在提升" : " · 未提升（当前充电器或温度不适用）") : "未开启");
+  const sel = $("boost-tier");
+  if (document.activeElement !== sel && k && k.tier) sel.value = String(k.tier);
+}
+
+/* ---------- log ---------- */
+
+async function loadEvents() {
+  try {
+    app.events = await ctl("events", "200");
+    paintEvents();
+  } catch (e) { /* keep last */ }
+}
+
+function paintEvents() {
+  const host = $("events");
+  host.textContent = "";
+  const list = app.events.filter((e) => app.evFilter === "all" || e.level === app.evFilter || (app.evFilter === "guard" && e.level === "error")).slice().reverse();
+  if (!list.length) { host.appendChild(el("li", "empty", "暂无事件")); host.firstChild.style.display = "block"; return; }
+  for (const e of list.slice(0, 150)) {
+    const li = el("li", "ev-" + e.level);
+    li.appendChild(icon(e.level === "guard" ? "i-shield" : e.level === "warn" || e.level === "error" ? "i-alert" : "i-info"));
+    li.appendChild(el("span", "", e.msg));
+    const t = el("time", "", new Date(e.ts * 1000).toTimeString().slice(0, 8));
+    li.appendChild(t);
+    host.appendChild(li);
+  }
+}
+
+function paintDiag(s) {
+  const host = $("diag");
+  const d = s.daemon || {}, o = s.overrides || {}, sc = s.scene || {};
+  const up = Number.isFinite(d.uptime_s) ? Math.floor(d.uptime_s / 3600) + " 时 " + Math.floor((d.uptime_s % 3600) / 60) + " 分" : "—";
+  const ovName = { verified: "已生效并校验", pending: "等待校验", failed: "校验失败，已回滚", removed: "未安装", disabled: "已撤掉" }[o.state] || o.state;
+  const items = [
+    ["守护进程", (d.state === "running" ? "运行中" : "未运行") + (d.pid ? " · pid " + d.pid : "")],
+    ["版本", d.version], ["运行时长", up], ["工作模式", { smart: "智能", balanced: "均衡", stock: "原厂" }[s.mode] || s.mode],
+    ["兜底曲线", (ovName || "—") + (Number.isFinite(o.files) ? " · " + o.files + " 个文件" : "")],
+    ["原厂温控档位", s.control && Number.isFinite(s.control.stock_level) ? String(s.control.stock_level) : "—"],
+    ["mi_thermald 场景", Number.isFinite(sc.sconfig) ? String(sc.sconfig) : "—"],
+    ["Buck 提升补丁", s.kpm ? (s.kpm.loaded ? "已加载" : "未加载") : "—"],
+  ];
+  host.textContent = "";
+  for (const [k, v] of items) {
+    const r = el("div", "kv");
+    r.appendChild(el("span", "", k));
+    r.appendChild(el("b", "", v || "—"));
+    host.appendChild(r);
+  }
+  setText("version", d.version ? "v" + d.version.replace(/^v/, "") : "");
+}
+
+/* ---------- loop ---------- */
+
+async function poll() {
+  let s;
+  try {
+    s = await ctl("status");
+  } catch (e) {
+    $("conn").className = "chip conn critical";
+    $("conn").textContent = "未连接";
+    banner("error", "读不到守护进程状态：" + e.message);
+    return;
+  }
+  app.status = s;
+  const stopped = s.daemon && s.daemon.state === "stopped";
+  $("conn").className = "chip conn " + (app.demo ? "accent" : stopped ? "serious" : "good");
+  $("conn").textContent = app.demo ? "演示数据" : stopped ? "守护进程未运行" : "实时";
+  if (app.demo) banner("demo", "当前在电脑浏览器里预览，数据是模拟的。在 SukiSU 模块页打开才是真实数据。");
+  else if (stopped) banner("error", "守护进程没有在运行，显示的是最后一次状态。", { label: "启动", run: startDaemon });
+  else banner("", "");
+  if (!stopped) pushRow(rowFromStatus(s));
+  paintOverview(s);
+  app.charts.spark.setData(app.rows, 300);
+  const recent = app.rows.slice(-300).map((r) => r.power).filter(Number.isFinite);
+  setText("spark-range", recent.length ? Math.min(...recent).toFixed(1) + "–" + Math.max(...recent).toFixed(1) + " W" : "");
+  if (app.tab === "charts") paintCharts();
+  if (app.tab === "log") paintDiag(s);
+  paintBoost(s);
+  if (s.events_seq !== app.eventsSeq) { app.eventsSeq = s.events_seq; if (app.tab === "log") loadEvents(); }
+}
+
+function showTab(name) {
+  app.tab = name;
+  for (const b of document.querySelectorAll(".tab")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== "view-" + name;
+  if (name === "charts") {
+    paintCharts();
+    ctl("envelope").then((e) => { app.envelope = e; paintEnvelope(); }).catch(() => {});
+  }
+  if (name === "log") { loadEvents(); if (app.status) paintDiag(app.status); }
+  if (name === "policy") loadConfig().catch((e) => toast("读取配置失败：" + e.message));
+  window.scrollTo({ top: 0 });
+}
+
+function bind() {
+  for (const b of document.querySelectorAll(".tab")) b.addEventListener("click", () => showTab(b.dataset.tab));
+  for (const b of $("range").children) b.addEventListener("click", () => {
+    app.win = Number(b.dataset.win);
+    for (const x of $("range").children) x.classList.toggle("on", x === b);
+    paintCharts();
+  });
+  $("tbl").closest("details").addEventListener("toggle", paintTable);
+  for (const b of $("cooler-seg").children) b.addEventListener("click", () => command("散热器：" + b.textContent, "cooler", b.dataset.cooler));
+  $("bp-toggle").addEventListener("change", (e) => command(e.target.checked ? "已启用旁路供电" : "已关闭旁路供电", "bypass", e.target.checked ? "on" : "off"));
+  for (const b of $("mode-seg").children) b.addEventListener("click", () => {
+    if (app.cfg && b.dataset.mode === app.cfg.mode) return;
+    command("工作模式：" + b.textContent, "mode", b.dataset.mode);
+  });
+  for (const b of $("prof-seg").children) b.addEventListener("click", () => { app.prof = b.dataset.prof; renderPolicy(); });
+  for (const box of document.querySelectorAll("#view-policy input[type=checkbox][data-key]")) {
+    box.addEventListener("change", () => { setPath(app.draft, box.dataset.key, box.checked); updateSaveBar(); });
+  }
+  $("app-add").addEventListener("click", () => { if (addApp($("app-input").value)) $("app-input").value = ""; });
+  $("app-input").addEventListener("keydown", (e) => { if (e.key === "Enter") $("app-add").click(); });
+  $("app-add-top").addEventListener("click", () => {
+    const pkg = app.status && app.status.scene && app.status.scene.top_pkg;
+    if (!pkg) toast("读不到前台应用");
+    else if (addApp(pkg)) toast("已添加 " + pkg + "，记得保存");
+  });
+  $("btn-save").addEventListener("click", save);
+  $("btn-revert").addEventListener("click", () => { app.draft = deepCopy(app.cfg); renderPolicy(); });
+  armed($("btn-defaults"), "再点一次确认", () => command("参数已恢复默认", "config", "reset").then(() => { app.draft = deepCopy(app.cfg); renderPolicy(); }));
+  armed($("btn-restore"), "再点一次确认", () => command("已恢复原厂", "restore"));
+  $("boost-enable").addEventListener("change", (e) => shellCtl(e.target.checked ? "enable" : "disable", e.target.checked ? "已开启 Buck 提升" : "已关闭 Buck 提升"));
+  $("boost-tier").addEventListener("change", (e) => shellCtl("set tier " + (e.target.value === "1" ? "1" : "2"), "最高档位已更新"));
+  for (const b of $("ev-filters").children) b.addEventListener("click", () => {
+    app.evFilter = b.dataset.f;
+    for (const x of $("ev-filters").children) x.classList.toggle("accent", x === b);
+    paintEvents();
+  });
+  $("btn-diag").addEventListener("click", async () => {
+    try { const r = await ctl("diag"); toast("已保存到 " + r.path); } catch (e) { toast("导出失败：" + e.message); }
+  });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => location.reload());
+}
+
+async function main() {
+  bind();
+  try {
+    await initBackend();
+  } catch (e) {
+    banner("error", e.message);
+    return;
+  }
+  initCharts();
+  try {
+    app.rows = parseHistory(await ctl("history", "1800"));
+  } catch (e) { /* history is optional */ }
+  loadConfig().catch(() => {});
+  await poll();
+  setInterval(() => { if (!document.hidden) poll(); }, 1000);
+}
+
+main();

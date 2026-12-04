@@ -8,19 +8,32 @@ set -eu
 cd -- "$(dirname -- "$0")/.."
 
 if [[ ${1:-} = static ]]; then
-    scripts=(module/*.sh module/bin/*.sh scripts/build.sh tests/host_check.sh)
+    mapfile -t module_scripts < <(find module -type f -name '*.sh' | sort)
+    scripts=("${module_scripts[@]}" scripts/build.sh tests/host_check.sh)
     for file in "${scripts[@]}"; do
         bash -n "$file"
         printf 'bash -n OK  %s\n' "$file"
     done
     if command -v dash >/dev/null; then
-        for file in module/*.sh module/bin/*.sh; do dash -n "$file"; done
-        printf 'dash -n OK  module/*.sh module/bin/*.sh\n'
+        for file in "${module_scripts[@]}"; do dash -n "$file"; done
+        printf 'dash -n OK  all module shell files\n'
     fi
-    # The module must never write sysfs/procfs, set props or touch partitions.
-    pattern='setprop|resetprop|> */sys|> */proc|>> */sys|tee +/sys|thermal.*>|dd |fastboot|insmod|rmmod|/dev/block'
-    if grep -nE "$pattern" module/*.sh module/bin/*.sh; then
-        printf 'FAIL forbidden pattern\n' >&2
+
+    # Read-only telemetry can name these nodes. Shell redirections and voters
+    # using them are forbidden, including paths built with a directory variable.
+    hazards='board_sensor_temp|board_temp|temp_state|connector_temp[[:alnum:]_]*|wired_thermal_remove|wired_chg_curr|wired_ctrl_limit|debug_ctrl|input_suspend|shipmode[[:alnum:]_]*|fake_[[:alnum:]_]+|pd_verifed|mos_ctrl|lpd_[[:alnum:]_]+|ovpgate|fsw|input_current_limit|constant_charge_current|charge_control_limit|power_limit'
+    clients='[[:alnum:]_]*(MTBF|mtbf|shell)[[:alnum:]_]*[[:space:]]+(buck|quick|all|main_buck|aux_buck|quick_main|quick_aux|div[124])([[:space:]]|$)'
+    shell_pattern='setprop|resetprop|> */sys|> */proc|>> */sys|tee +/sys|thermal.*>|dd |fastboot|insmod|rmmod|/dev/block'
+    sinks="(>|tee[[:space:]])[[:space:]]*[^[:space:];|<>]*($hazards|thermal_zone[0-9]+/temp|power_supply/[^/]+/temp)([^[:alnum:]_]|$)"
+    if grep -nE "$shell_pattern|$sinks|$clients" "${module_scripts[@]}"; then
+        printf 'FAIL forbidden shell pattern\n' >&2
+        exit 1
+    fi
+    # The Rust reader takes a directory and a field name separately. Whole
+    # hazard paths belong only in the write-allowlist rejection fixtures.
+    rust_paths="/sys/[^\"[:space:]]*/($hazards|thermal_zone[0-9]+/temp|power_supply/[^/]+/temp)([^[:alnum:]_]|$)"
+    if grep -RnE --include='*.rs' --exclude='allowlist_tests.rs' "$rust_paths|\"$clients" oucd/src; then
+        printf 'FAIL forbidden Rust path or voter name\n' >&2
         exit 1
     fi
     printf 'forbidden-pattern scan: 0 matches\n'

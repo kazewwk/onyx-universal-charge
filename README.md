@@ -1,109 +1,94 @@
 # Onyx Universal Charge (OUC)
 
-面向 **Redmi Turbo 4 Pro / POCO F7（代号 onyx，骁龙 8s Gen 4 / SM8735）** 的第三方协议充电优化项目。
+面向 **Redmi Turbo 4 Pro / POCO F7（代号 onyx，骁龙 8s Gen 4 / SM8735）** 的充电优化模块，需要 SukiSU（支持 KPM）。
 
-> **当前状态：v0.1.2 已在维护者手机上安装运行（开机自启已验证），功能验证全部通过，还没有任何充电实测。** 见 [05_verification.md](docs/05_verification.md)、[06_delivery.md](docs/06_delivery.md)。 所有提速数字都是按源码推算的**估算**。
-> 需要 SukiSU（支持 KPM）。不刷任何分区，卸载 KPM 即还原。
+> **当前状态：v0.2.0 开发中。** 代码与电脑端测试在 CI 上完成后，才会上手机验证。所有提速说法都是按源码和原厂配置推算的**估算**，以手机实测为准。
+> v0.1.2（只有第三方快充 Buck 提升）已在维护者手机上运行，见 [05_verification.md](docs/05_verification.md)。
 
-## 它做什么
+## v0.2 做什么：智能充电温控
 
-小米 MCA 充电框架给第三方充电器的 Buck 通路默认电流偏保守。OUC 用一个 KPM 热补丁，**只在原厂上限之内**把这几个默认值调高，并按温度自动降档：
+原厂 `mi_thermald` 只按一个「机身表面估算温度」限充电电流，亮屏时从 **32 ℃** 起就开始压，电池、USB 接口、充电芯片的温度都不参与。这是「拿着烫不烫手」的标准，息屏放桌上充电也照样执行，所以偏保守。分析过程见 [10_thermal_design.md](docs/10_thermal_design.md) 第 2 节。
 
-| 充电器 | 原厂（输入 / 电池 mA） | OUC 满档 | 预期（估算，温控档位 0，电池 3.9 V） |
-|---|---|---|---|
-| 第三方 PD 固定档（9 V，无 PPS） | 1600 / 3000 | 2000 / 3600 | 约 13.0 W → 15.6 W |
-| QC3 A 类（9 V） | 1600 / 3600 | 2000 / 3600（电池电流不动） | 约 14.4 W → 15.6 W |
-| QC2（9 V） | 1200 / 2600 | 1600 / 3600 | 约 10.8 W → 14.4 W |
-| 小米 MiPPS、公版 PPS、QC3 B 类 / QC3.5 | — | **不介入**，完全原厂 | — |
+OUC 0.2 换成三层结构：
 
-温度分档（实际电流还要和原厂温控取较小值）：
+| 层 | 内容 | 守护进程挂了会怎样 |
+|---|---|---|
+| L0 驱动 / 硬件保护 | JEITA、接口防烧、过压过流、电荷泵保护 | **不动**，一直有效 |
+| L1 兜底曲线 | 只改 mi_thermald 配置里两段充电温控的数值：开始限流的机身温度从 32 ℃ 后移到 38 ℃，最后几级（1 A / 0.6 A）只比原厂晚 0.5–1.5 ℃ | 仍然有效，手机照样按机身温度降流 |
+| L2 `oucd` 闭环 | 同时看电池、充电芯片、USB 接口、机身温度和升温速率，按场景把温度稳定在目标值；通过驱动的投票接口**只能压低电流**，永远不会高于 L1 | 投票只降不升；监护脚本会撤销投票 |
 
-| 档 | 条件 |
-|---|---|
-| 满档 | 电池 15–38 ℃ 且接口 < 42 ℃ |
-| 中档（PD 1800 / 3300，QC3 1800，QC2 1400 / 3300） | 电池 38–42 ℃ 或接口 42–50 ℃ |
-| 回原厂 | 电池 ≥ 42 ℃、接口 ≥ 50 ℃、电池 < 15 ℃、电量 ≥ 80 % |
+场景与默认目标温度（WebUI 可调）：
 
-降档立即生效；温度回落后稳定 30 秒才升档。
-WebUI 的「最高档位」可以选满档或中档（只能往下选），温度高时照样自动降。
+| 场景 | 电池 | 机身 | USB 接口 | 充电芯片 | 最大电流 |
+|---|---|---|---|---|---|
+| 息屏 | 42 ℃ | 44 ℃ | 46 ℃ | 52 ℃ | 13.5 A |
+| 亮屏 | 40 ℃ | 41 ℃ | 45 ℃ | 50 ℃ | 13.5 A |
+| 游戏 | 38 ℃ | 40 ℃ | 44 ℃ | 48 ℃ | 8 A |
+| 外置散热器 | 41 ℃ | 43 ℃ | 46 ℃ | 52 ℃ | 13.5 A |
 
-**为什么没有 15 / 20 V 固定档**：原厂在这台手机上只用 5 V / 9 V 固定档，Buck 通路也是按这两档设计的，而且 9 V 时电池电流已经到 3.6 A 上限，加高压不会更快。要第三方高功率，请用支持 **PPS** 的 PD 充电器，手机原厂会自动走电荷泵、用高电压。
+硬上限：电池 46 ℃、机身 46 ℃、接口 52 ℃、芯片 60 ℃（只能调低）。任一项达到，OUC 把电流压到最低档并撤掉兜底曲线、交回原厂曲线，回落 3 ℃ 后恢复。
 
-一句话原则：**去掉不合理的软件限制，不拆任何安全保护。** 原厂温控、JEITA、过压过流、截止电压电流、电量计全部不动。
+协议：小米 MiPPS、公版 PPS、QC3 B 类 / QC3.5 走电荷泵，用电荷泵投票；PD 固定档、QC2、QC3 A 类走 Buck，用 Buck 投票，并保留 v0.1 的 Buck 默认电流提升。
+
+**旁路供电**：MCA 驱动没有真正的有线旁路。OUC 用「关闭电池充电、保留输入」实现，充电器直接给手机供电；功率受输入限流约束（PD 9 V 约 14 W），游戏负载更高时电池会补足。默认关闭，开启后只在游戏场景、电量 ≥ 20 % 时生效。
+
+一句话原则：**放宽不合理的舒适度限流，不拆任何安全保护。** 不伪造任何温度，不改 JEITA、过压过流、截止电压电流、电量计，不写驱动的「一键解除温控」开关。完整边界见设计文档第 3 节。
 
 ## 安装与使用
 
-1. 从 [Actions](../../actions) 最新一次成功构建下载 `ouc-v0.1.2.zip`，核对 `SHA256SUMS`。
-2. 在 SukiSU 管理器里安装模块，重启。
+1. 从 [Actions](../../actions) 最新一次成功构建下载 `ouc-v0.2.0.zip`，核对 `SHA256SUMS`。
+2. 在 SukiSU 管理器里安装（覆盖 v0.1），重启。
 3. 打开模块的 WebUI：
-   - 打开「自动优化」即开始工作。插上充电器后看顶部徽标：「OUC 已介入 · 满档」或「原厂策略」，下面写明原因。
-   - 「持久化」默认关闭：不勾选，重启后回到原厂。
-   - 「恢复原厂」立即撤销提升并卸载 KPM。
-4. 命令行（root）：`/data/adb/modules/ouc/bin/ouc-ctl.sh status | enable | disable | restore`。
-
-已装 `onyxcharge` 等其他充电模块时，建议先停用，避免互相覆盖。
+   - **概览**：电池功率、协议与通路、OUC 状态和限制因素、四个温度的目标与余量、场景、旁路。
+   - **曲线**：电流、温度实时曲线（5 / 15 / 30 分钟），兜底曲线与原厂对比，当前场景目标。
+   - **策略**：智能 / 均衡 / 原厂模式，各场景目标温度，硬上限，高电量降温，游戏应用列表，旁路，Buck 提升。
+   - **日志**：事件记录、诊断信息、导出诊断报告。
+4. 命令行（root）：`/data/adb/modules/ouc/bin/oucd ctl status`，完整命令见设计文档第 9.3 节。
 
 ## 回滚
 
-| 级别 | 方法 |
+| 方法 | 效果 |
 |---|---|
-| L0 | WebUI「恢复原厂」，或停用 / 卸载模块 |
-| L1 | `ksud kpm unload ouc` |
-| L2 | SukiSU 安全模式：开机第一屏后连续按放音量下键 ≥ 3 次 |
-| L3 / L4 | OUC 不写分区，用不到；备份与脚本见 [docs/01_backup_rollback.md](docs/01_backup_rollback.md) |
+| WebUI「恢复原厂」或 `oucd ctl restore` | 撤销投票、删除兜底曲线文件、重启 mi_thermald，只保留监控 |
+| SukiSU 里停用模块 | 守护进程立即撤销一切；下次开机由 `post-fs-data.d` 守卫脚本再清一遍 |
+| 卸载模块 | 同上，并删除守卫脚本和 `/data/adb/ouc` |
+| SukiSU 安全模式（开机按音量下键） | 所有模块停用，守卫脚本在开机早期删除兜底曲线文件 |
 
-脚本：`scripts/rollback.sh` / `scripts/rollback.bat`。
-
-## 安全红线（摘要）
-
-完整版见 [docs/TASK_PROMPT.md](docs/TASK_PROMPT.md) 第二节。
-
-- 不修改、不绕过、不关闭：电池温控、JEITA、OVP/OCP/UVP、短路保护、电量计/BMS、截止电压与截止电流、USB 口过温/进水检测、电池老化降额、原厂 thermal 服务。
-- 不提高任何 SOC/温度下原厂允许的最大电池电流和截止电压。
-- 不请求超过充电器宣告的电压/电流；无 5 A e-marker 线时电流 ≤ 3 A；不请求原厂驱动从未在本机使用过的电压档。
-- 识别到小米认证适配器（MiPPS）时完全透传，OUC 不介入。
-- OUC 自带一层更保守的保护，且只能调严不能调松；守护进程异常时自动回落原厂默认。
+OUC 不写任何分区。兜底曲线只放在 `/data/vendor/thermal/config/`，每个文件都有 sha256 登记，删除前比对，不碰别人的文件。
 
 ## 阶段
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 0 | 手机只读体检、充电栈地图、源码匹配 | 完成：[00_recon_report.md](docs/00_recon_report.md)、[00_dt_limits.md](docs/00_dt_limits.md) |
-| 1 | 备份与分级回滚基线 | 完成：[01_backup_rollback.md](docs/01_backup_rollback.md) |
-| 2 | 改动前基线实测 | 用户决定跳过充电实测：[02_baseline.md](docs/02_baseline.md) |
-| 3 | 定位瓶颈、选择技术路线 | 完成，路线 B（KPM）：[03_diagnosis_and_plan.md](docs/03_diagnosis_and_plan.md) |
-| 4 | 实现（KPM / 模块 / WebUI） | 代码与电脑端测试完成：[04_implementation.md](docs/04_implementation.md) |
-| 5 | 改后验证 | 功能验证完成，没有充电实测：[05_verification.md](docs/05_verification.md) |
-| 6 | 交付 | 完成：[06_delivery.md](docs/06_delivery.md) |
-
-## 已知限制
-
-- 没有改前 / 改后实测，收益是估算。
-- PD 固定档沿用原厂 9 V；不支持 12 / 15 / 20 V 固定档（原厂从未在本机使用，且目标 9 V 时输入到 10 V 就会触发原厂电感保护）。选档只有「最高档位」满档 / 中档。
-- MiPPS、公版 PPS、QC3 B 类 / QC3.5 走电荷泵，全部沿用原厂策略。
-- 原厂温控档位 ≥ 1（亮屏、发热）时，温控那一票通常比 OUC 更低，OUC 不起作用。这是有意的。
-- 温度、SOC、充电器类型任一不可读时，OUC 不介入。
+| v0.1 | 第三方快充 Buck 提升（KPM） | 已交付：[06_delivery.md](docs/06_delivery.md) |
+| v0.2 设计 | 瓶颈分析、分层架构、控制律、接口契约 | 完成：[10_thermal_design.md](docs/10_thermal_design.md) |
+| v0.2 实现 | Rust 守护进程 `oucd`、配置补丁器、模块脚本、WebUI、CI | 进行中 |
+| v0.2 手机验证 | 采集、安装、回滚、各协议充电观察 | 待手机连接 |
 
 ## 目录
 
 ```
-kpm/         KPM 源码（GPL-2.0）
-module/      SukiSU 模块：守护进程、策略、WebUI
+oucd/        Rust 守护进程（温控闭环、配置补丁器、命令接口）
+kpm/         v0.1 KPM 源码（Buck 默认电流提升）
+module/      SukiSU 模块：脚本、兜底曲线数据、WebUI
 tests/       电脑端测试
 scripts/     构建与分级回滚脚本
-docs/        任务说明与各阶段报告
-tools/       阶段 0–2 的只读采集与记录脚本（手机端只写 /data/local/tmp/ouc/）
-recon/       源码核对记录；原始采集数据只保存在本地，不入库
-WORKLOG.md   每条命令、目的、结果摘要
+docs/        设计与各阶段报告
+tools/       只读采集脚本（手机端只写 /data/local/tmp/ouc/）
 ```
 
 ## 构建
 
-CI（`.github/workflows/build.yml`）会依次运行 `tests/host_check.sh static`、`tests/host_check.sh`、解析器测试，再用固定提交的 KernelPatch SDK 编译 aarch64 `ouc.kpm` 并打包。本地：`scripts/build.sh <SDK 路径>`。
+CI（`.github/workflows/build.yml`）：shell 静态检查与策略场景测试、KPM 解析器测试、`cargo test`、用 Android NDK 交叉编译 aarch64 `oucd`、编译 KPM、打包。本机没有 Rust 工具链时以 CI 为准。
 
 ## 许可证与外部来源
 
-GPL-2.0-only（见 [LICENSE](LICENSE)）；脚本标注 GPL-2.0-or-later。KPM SDK 来自 SukiSU-Nova/SukiSU_KernelPatch_patch（GPL-2.0，CI 编译时拉取，不入库）。字段偏移参考 crDroid sm8735 内核树的 MCA 源码（GPL-2.0），没有复制其代码。
+GPL-2.0-only（见 [LICENSE](LICENSE)）；脚本标注 GPL-2.0-or-later。
+
+- KPM SDK：SukiSU-Nova/SukiSU_KernelPatch_patch（GPL-2.0，CI 编译时拉取，不入库）。
+- MCA 驱动行为参考 crDroid sm8735 内核树（GPL-2.0），没有复制代码。
+- 参考了 MiThermalScheduler、MiThermalTuner（GPL-3.0）、ChargeSpeedAdjuster、charge-turbo（AGPL-3.0）的思路，没有复制代码；不采用其中的温度伪造和关闭保护的做法。详见设计文档第 12 节。
+- Rust 依赖 `aes`、`cbc`、`serde`、`serde_json`、`libc` 按 MIT 条款引入。
 
 ## 免责声明
 

@@ -1,98 +1,260 @@
 <!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>OUC 充电优化</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>OUC 智能温控</title>
   <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header>
-      <h1>OUC 充电优化</h1>
-      <p id="connection" class="muted" role="status">正在读取设备状态…</p>
-    </header>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path fill="currentColor" d="M13.2 2 4.6 13.4c-.4.5 0 1.1.6 1.1H11l-1.2 7.1c-.1.6.7.9 1.1.4l8.5-11.4c.4-.5 0-1.1-.6-1.1H13l1.3-7.1c.1-.6-.7-.9-1.1-.4Z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="m8 12.5 2.6 2.5L16 9.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-thermo" viewBox="0 0 24 24"><path d="M10 4a2 2 0 1 1 4 0v9.3a4 4 0 1 1-4 0Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 9v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.6 3 8.4 7 10 4-1.6 7-5.4 7-10V6Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 8v5M12 16h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 9v6M14 9v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0Zm5 9v5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-bypass" viewBox="0 0 24 24"><path d="M4 12h5l2-4 2 8 2-4h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5M12 8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.3 2.8 17.5A2 2 0 0 0 4.5 20.5h15a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 9.5v4M12 16.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  <symbol id="i-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="currentColor"/></symbol>
+</svg>
 
-    <section class="card state" aria-labelledby="state-heading">
-      <div class="state-heading">
-        <h2 id="state-heading">当前策略</h2>
-        <strong id="active" class="badge">—</strong>
+<header class="top">
+  <div class="top-row">
+    <div class="brand"><svg><use href="#i-bolt"/></svg>OUC 智能温控 <small id="version"></small></div>
+    <span id="conn" class="chip conn">连接中…</span>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="页面">
+    <button class="tab" role="tab" data-tab="overview" aria-selected="true">概览</button>
+    <button class="tab" role="tab" data-tab="charts" aria-selected="false">曲线</button>
+    <button class="tab" role="tab" data-tab="policy" aria-selected="false">策略</button>
+    <button class="tab" role="tab" data-tab="log" aria-selected="false">日志</button>
+  </nav>
+  <div class="tabs-spacer"></div>
+</header>
+
+<main>
+  <div id="banner" class="banner" hidden></div>
+
+  <!-- 概览 -->
+  <section class="view" id="view-overview">
+    <div class="card hero">
+      <div class="hero-main">
+        <div class="hero-label">电池充电功率</div>
+        <div class="hero-value num"><span id="h-power">—</span><small>W</small></div>
+        <div class="hero-sub num" id="h-sub">—</div>
+        <div class="chips"><span class="chip" id="h-proto">—</span><span class="chip" id="h-path">—</span></div>
       </div>
-      <p id="reason">—</p>
-      <p id="boost" class="boost" hidden></p>
-      <p id="kernel" class="muted">内核补丁：—</p>
-    </section>
+      <div class="ring" aria-label="电量">
+        <svg viewBox="0 0 100 100"><circle class="track" cx="50" cy="50" r="42" fill="none" stroke-width="9"/><circle class="bar" id="ring-bar" cx="50" cy="50" r="42" fill="none" stroke-width="9" stroke-linecap="round" stroke-dasharray="263.9" stroke-dashoffset="263.9"/></svg>
+        <div class="center"><b class="num"><span id="h-soc">—</span><small>%</small></b><span id="h-status">—</span></div>
+      </div>
+    </div>
 
-    <section class="card" aria-labelledby="reading-heading">
-      <h2 id="reading-heading">实时充电</h2>
-      <dl class="readings">
-        <div><dt>VBUS</dt><dd id="vbus">—</dd></div>
-        <div><dt>IBUS</dt><dd id="ibus">—</dd></div>
-        <div><dt>输入功率（估算）</dt><dd id="power">—</dd></div>
-        <div><dt>充电器类型</dt><dd id="real-type">—</dd></div>
-        <div><dt>电池电压</dt><dd id="battery-voltage">—</dd></div>
-        <div><dt>电池电流</dt><dd id="battery-current">—</dd></div>
-        <div><dt>SOC</dt><dd id="soc">—</dd></div>
-        <div><dt>电池温度</dt><dd id="battery-temp">—</dd></div>
-        <div><dt>接口温度</dt><dd id="connector-temp">—</dd></div>
-        <div><dt>有线温控档位</dt><dd id="thermal-level">—</dd></div>
-      </dl>
-      <h3>当前生效的限制来源</h3>
-      <dl class="limits">
-        <dt>输入电流 iin_limit</dt><dd id="input-limit">—</dd>
-        <dt>电池电流 ichg_limit</dt><dd id="charge-limit">—</dd>
-      </dl>
-    </section>
+    <div class="card">
+      <div class="state-row">
+        <span class="chip" id="s-chip"><svg><use href="#i-dot"/></svg><span>—</span></span>
+        <span class="muted small" id="s-limiter"></span>
+      </div>
+      <p class="reason" id="s-reason">—</p>
+      <div class="meter-track" aria-hidden="true">
+        <div class="meter-fill" id="m-fill" style="width:0"></div>
+        <div class="meter-stock" id="m-stock" style="left:0"></div>
+        <div class="meter-actual" id="m-actual" style="left:0"></div>
+      </div>
+      <div class="meter-legend">
+        <div><span class="key key-target"></span>OUC 允许<b class="num" id="m-target">—</b></div>
+        <div><span class="key key-actual"></span>实际电流<b class="num" id="m-actual-v">—</b></div>
+        <div><span class="key key-stock"></span>原厂此刻（估）<b class="num" id="m-stock-v">—</b></div>
+      </div>
+    </div>
 
-    <section class="card" aria-labelledby="control-heading">
-      <h2 id="control-heading">优化设置</h2>
-      <fieldset id="controls" aria-labelledby="control-heading" disabled>
-        <label class="row"><span>自动优化</span><input type="checkbox" id="mode" role="switch"></label>
-        <label class="row"><span>最高档位<small>选中档时温度再低也只用中档；温度高时照样自动降</small></span><select id="tier-max"><option value="2">满档</option><option value="1">中档</option></select></label>
-        <label class="row"><span>PD 固定档<small>满档 2000 / 3600 mA</small></span><input type="checkbox" id="pd" role="switch"></label>
-        <label class="row"><span>QC3<small>满档输入 2000 mA</small></span><input type="checkbox" id="qc3" role="switch"></label>
-        <label class="row"><span>QC2<small>满档 1600 / 3600 mA</small></span><input type="checkbox" id="qc2" role="switch"></label>
-        <label class="row"><span>设置输入电流上限</span><input type="checkbox" id="cap-enabled"></label>
-        <div class="cap">
-          <div class="row">
-            <label for="cap">输入电流上限</label>
-            <output id="cap-value" for="cap">未设置</output>
+    <div class="temps" id="temps"></div>
+
+    <div class="card">
+      <div class="card-head"><h2>场景</h2><span class="aside">自动识别</span></div>
+      <div class="seg readonly" id="scene-seg">
+        <button data-scene="screen_off" tabindex="-1">息屏</button>
+        <button data-scene="screen_on" tabindex="-1">亮屏</button>
+        <button data-scene="game" tabindex="-1">游戏</button>
+        <button data-scene="cooler" tabindex="-1">散热器</button>
+      </div>
+      <div style="margin-top:6px">
+        <div class="kv"><span>前台应用</span><b id="sc-pkg" class="small">—</b></div>
+        <div class="kv"><span>外置散热器</span>
+          <div class="seg" id="cooler-seg" style="width:180px">
+            <button data-cooler="auto">自动</button><button data-cooler="on">开</button><button data-cooler="off">关</button>
           </div>
-          <input id="cap" type="range" min="500" max="2000" step="50" value="2000" disabled>
-          <p class="muted">只能往下调。小米快充、PPS 不受影响。</p>
         </div>
-        <details class="rules">
-          <summary>温度怎么控制</summary>
-          <ul>
-            <li>电池 15–38 ℃ 且接口 &lt; 42 ℃：满档</li>
-            <li>电池 38–42 ℃ 或接口 42–50 ℃：中档（PD 1800 / 3300，QC3 1800，QC2 1400 / 3300 mA）</li>
-            <li>电池 ≥ 42 ℃、接口 ≥ 50 ℃、电池 &lt; 15 ℃ 或电量 ≥ 80%：回原厂</li>
-            <li>降档立即生效；温度回落后稳定 30 秒才升档</li>
-            <li>「最高档位」只能往下选，不会突破上面的温度限制</li>
-            <li>原厂温控照常生效，实际电流取两者中较低的</li>
-          </ul>
-        </details>
-        <label class="row">
-          <span>持久化（开机自动启用）</span><input type="checkbox" id="persist">
-        </label>
-        <div class="actions">
-          <button type="button" id="restore" class="danger">恢复原厂</button>
-          <button type="button" id="export">导出日志</button>
-        </div>
-      </fieldset>
-      <p id="message" class="message" role="status" hidden></p>
-    </section>
-
-    <section id="log-panel" class="card" hidden>
-      <label for="log-text">最近 200 行日志</label>
-      <textarea id="log-text" rows="8" readonly spellcheck="false"></textarea>
-      <div class="actions">
-        <a id="log-download" download="ouc.log" class="button">下载日志</a>
-        <button type="button" id="log-select">选中文本</button>
       </div>
-    </section>
-  </main>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <div class="grow">
+          <div class="title">旁路供电</div>
+          <div class="desc" id="bp-desc">—</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="bp-toggle" aria-label="旁路供电"><span></span></label>
+      </div>
+      <div class="kv" style="margin-top:8px"><span>当前</span><b id="bp-state">—</b></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>近 5 分钟电池功率</h2><span class="aside num" id="spark-range"></span></div>
+      <div id="spark"></div>
+    </div>
+  </section>
+
+  <!-- 曲线 -->
+  <section class="view" id="view-charts" hidden>
+    <div class="range" id="range">
+      <button data-win="300" class="on">5 分钟</button>
+      <button data-win="900">15 分钟</button>
+      <button data-win="1800">30 分钟</button>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>电池电流</h2><span class="aside">A</span></div>
+      <div class="legend" id="lg-current"></div>
+      <div id="c-current"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>温度</h2><span class="aside">℃</span></div>
+      <div class="legend" id="lg-temp"></div>
+      <div id="c-temp"></div>
+      <p class="note" id="temp-note"></p>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>兜底曲线</h2><span class="aside" id="env-file"></span></div>
+      <p class="note" style="margin:0 0 10px">横轴机身温度（℃），纵轴 mi_thermald 允许的最大电池电流（A）。守护进程停止时，手机按这条线降流。</p>
+      <div class="legend" id="lg-env"></div>
+      <div id="c-env"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>当前场景目标</h2><span class="aside" id="tg-scene"></span></div>
+      <div class="bars" id="target-bars"></div>
+      <p class="note">绿色到目标值内满速；接近目标开始减流；红色区为硬上限，超过即交回原厂温控。</p>
+    </div>
+    <div class="card">
+      <details class="table">
+        <summary>数据表（最近 20 秒）</summary>
+        <div class="tbl-wrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+      </details>
+    </div>
+  </section>
+
+  <!-- 策略 -->
+  <section class="view" id="view-policy" hidden>
+    <div class="card">
+      <h2>工作模式</h2>
+      <div class="seg" id="mode-seg" style="margin-top:10px">
+        <button data-mode="smart">智能</button><button data-mode="balanced">均衡</button><button data-mode="stock">原厂</button>
+      </div>
+      <p class="mode-desc" id="mode-desc"></p>
+    </div>
+
+    <div class="card">
+      <h2>场景目标温度</h2>
+      <p class="sub">守护进程把各处温度稳定在目标以下，越接近目标电流越小。</p>
+      <div class="seg" id="prof-seg">
+        <button data-prof="screen_off">息屏</button><button data-prof="screen_on">亮屏</button><button data-prof="game">游戏</button><button data-prof="cooler">散热器</button>
+      </div>
+      <div id="prof-fields" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>硬上限</h2>
+      <p class="sub">任一温度达到硬上限，立即交回原厂温控，回落 3 ℃ 后恢复。只能调低。</p>
+      <div id="hard-fields"></div>
+    </div>
+
+    <div class="card">
+      <h2>高电量降温</h2>
+      <p class="sub">电量高时把电池目标温度再调低，减少高电压高温对电池的损耗。</p>
+      <div id="taper-fields"></div>
+    </div>
+
+    <div class="card">
+      <h2>游戏应用</h2>
+      <p class="sub">这些应用在前台且亮屏时，按「游戏」场景控制。</p>
+      <div class="apps" id="apps"></div>
+      <div class="input-row">
+        <input type="text" id="app-input" placeholder="包名，如 com.example.game" autocapitalize="off" autocomplete="off" spellcheck="false">
+        <button class="btn small" id="app-add">添加</button>
+      </div>
+      <button class="btn small ghost" id="app-add-top" style="margin-top:8px">添加当前前台应用</button>
+    </div>
+
+    <div class="card">
+      <h2>旁路供电</h2>
+      <p class="sub">关闭电池充电、保留输入，由充电器直接供电。功率受输入限流约束（PD 9 V 约 14 W），游戏负载更高时电池会补足。</p>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">启用</div></div>
+        <label class="switch"><input type="checkbox" data-key="bypass.enabled"><span></span></label>
+      </div>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">仅游戏场景</div><div class="desc">关闭后，满足电量条件就一直旁路</div></div>
+        <label class="switch"><input type="checkbox" data-key="bypass.only_game"><span></span></label>
+      </div>
+      <div id="bypass-fields"></div>
+    </div>
+
+    <div class="card">
+      <h2>第三方快充提升（Buck）</h2>
+      <p class="sub">v0.1 功能：PD 固定档、QC2、QC3 A 类在原厂上限内提高默认电流。</p>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">自动优化</div><div class="desc" id="boost-desc">—</div></div>
+        <label class="switch"><input type="checkbox" id="boost-enable"><span></span></label>
+      </div>
+      <div class="kv"><span>最高档位</span>
+        <select id="boost-tier"><option value="2">满档</option><option value="1">中档</option></select>
+      </div>
+    </div>
+
+    <div class="card danger-zone">
+      <div class="row">
+        <div class="grow"><div class="title">恢复默认参数</div><div class="desc">所有温度目标、上限和列表回到出厂值</div></div>
+        <button class="btn small" id="btn-defaults">恢复默认</button>
+      </div>
+      <div class="row">
+        <div class="grow"><div class="title">恢复原厂</div><div class="desc">撤掉兜底曲线和 OUC 的限流投票，只保留监控</div></div>
+        <button class="btn small danger" id="btn-restore">恢复原厂</button>
+      </div>
+    </div>
+
+    <div class="actions" id="save-bar" hidden>
+      <span class="grow" id="save-count">有未保存的修改</span>
+      <button class="btn small ghost" id="btn-revert">撤销</button>
+      <button class="btn small primary" id="btn-save">保存</button>
+    </div>
+  </section>
+
+  <!-- 日志 -->
+  <section class="view" id="view-log" hidden>
+    <div class="card">
+      <div class="card-head"><h2>事件</h2>
+        <div class="filters aside" id="ev-filters">
+          <button class="chip accent" data-f="all">全部</button>
+          <button class="chip" data-f="guard">保护</button>
+          <button class="chip" data-f="warn">警告</button>
+        </div>
+      </div>
+      <ul class="events" id="events"></ul>
+    </div>
+    <div class="card">
+      <h2>诊断</h2>
+      <div style="margin-top:6px" id="diag"></div>
+      <button class="btn small" id="btn-diag" style="margin-top:12px">导出诊断报告</button>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="chart.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

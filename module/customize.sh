@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 [ "$(getprop ro.product.device)" = onyx ] || abort 'OUC 只支持 onyx。'
+case ${ARCH:-$(uname -m)} in
+    arm64|aarch64) ;;
+    *) abort 'OUC 需要 arm64 系统。' ;;
+esac
+[ -s "$MODPATH/bin/oucd" ] || abort '安装包缺少 oucd。'
 
 awk '
     $4 == "[mca_strategy_buckchg]" {
@@ -21,6 +26,16 @@ if [ -d /data/adb/modules/onyxcharge ] && [ ! -e /data/adb/modules/onyxcharge/di
     ui_print '警告：检测到已启用的 onyxcharge，请避免与 OUC 同时使用。'
 fi
 
-set_perm "$MODPATH/bin/ouc-ctl.sh" 0 0 0755
-set_perm "$MODPATH/bin/ouc-daemon.sh" 0 0 0755
-ui_print 'OUC 安装完成。默认采用原厂充电策略。'
+set_perm "$MODPATH/bin/oucd" 0 0 0755 || abort '无法设置 oucd 执行权限。'
+for script in "$MODPATH/"*.sh "$MODPATH/bin/"*.sh "$MODPATH/etc/"*.sh; do
+    set_perm "$script" 0 0 0755 || abort '无法设置 OUC 脚本执行权限。'
+done
+
+guard_dir=/data/adb/post-fs-data.d
+guard_tmp=$guard_dir/.ouc-thermal-guard.$$
+if ! mkdir -p "$guard_dir" || ! cp "$MODPATH/etc/ouc-thermal-guard.sh" "$guard_tmp" ||
+    ! set_perm "$guard_tmp" 0 0 0755 || ! mv -f "$guard_tmp" "$guard_dir/ouc-thermal-guard.sh"; then
+    rm -f "$guard_tmp"
+    abort '无法安装开机温控回滚脚本。'
+fi
+ui_print 'OUC 安装完成。智能充电温控将在开机后启动。'

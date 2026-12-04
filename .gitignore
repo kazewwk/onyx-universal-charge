@@ -10,3 +10,4 @@ recon/raw/*
 .codex-out/
 *.tmp
 /dist/
+oucd/target/

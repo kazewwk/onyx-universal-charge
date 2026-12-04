@@ -3,8 +3,13 @@
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
-    printf 'Usage: bash scripts/build.sh /path/to/SukiSU_KernelPatch_patch\n' >&2
+    printf 'Usage: OUCD_BIN=/path/to/oucd bash scripts/build.sh /path/to/SukiSU_KernelPatch_patch\n' >&2
     exit 2
+fi
+
+if [[ -z "${OUCD_BIN:-}" || ! -f "$OUCD_BIN" || ! -s "$OUCD_BIN" ]]; then
+    printf 'Set OUCD_BIN to the Android arm64 oucd binary before packaging.\n' >&2
+    exit 1
 fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -23,10 +28,11 @@ staging=$(mktemp -d "$dist/.ouc-build.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 mkdir -- "$staging/module"
 cp -R -- "$repo/module/." "$staging/module/"
+cp -- "$OUCD_BIN" "$staging/module/bin/oucd"
 cp -- "$repo/kpm/ouc.kpm" "$staging/ouc.kpm"
 cp -- "$staging/ouc.kpm" "$staging/module/ouc.kpm"
-chmod 0755 "$staging/module/"*.sh "$staging/module/bin/ouc-ctl.sh" "$staging/module/bin/ouc-daemon.sh"
-zip_name=ouc-v0.1.2.zip
+chmod 0755 "$staging/module/"*.sh "$staging/module/bin/"*.sh "$staging/module/etc/"*.sh "$staging/module/bin/oucd"
+zip_name=ouc-v0.2.0.zip
 
 (
     cd -- "$staging/module"

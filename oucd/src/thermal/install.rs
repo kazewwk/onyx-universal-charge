@@ -19,7 +19,8 @@ const BACKUPS: &str = "/data/adb/ouc/backup/thermal_config";
 const DECRYPTED: &str = "/data/vendor/thermal/decrypt.txt";
 const SERVICE_RC: &str = "/vendor/etc/init/hw/init.mi_thermald.rc";
 const HEALTH_S: f64 = 60.0;
-const VERIFY_S: f64 = 10.0;
+// mi_thermald dumps again about 30 s after a restart; allow for that write.
+const VERIFY_S: f64 = 40.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Desired {
@@ -260,9 +261,7 @@ struct Expected {
 }
 
 struct Verification {
-    // None while the active scene has no SIC section of ours: its dump cannot
-    // show OUC values, so the check waits for mi_thermald to load one that does.
-    deadline: Option<f64>,
+    deadline: f64,
     old_time: Option<SystemTime>,
     old_digest: Option<String>,
 }
@@ -284,7 +283,7 @@ impl Installer {
         &self.status
     }
 
-    pub fn tick(&mut self, sys: &impl Sys, desired: Desired, sconfig: Option<u32>, events: &mut EventLog) {
+    pub fn tick(&mut self, sys: &impl Sys, desired: Desired, events: &mut EventLog) {
         let now = sys.monotonic();
         if self.desired != Some(desired) {
             self.desired = Some(desired);
@@ -320,7 +319,7 @@ impl Installer {
         }
 
         let result = if self.verification.is_some() {
-            self.verify(sys, sconfig)
+            self.verify(sys)
         } else if self.work.is_some() {
             self.install_batch(sys, events)
         } else {
@@ -346,7 +345,7 @@ impl Installer {
         let mut work = self.work.take().expect("installation pending");
         let start = sys.monotonic();
         // Bound install work between controller ticks; verification also polls
-        // across ticks so the ten-second window never blocks thermal control.
+        // across ticks so the 40-second window never blocks thermal control.
         for _ in 0..16 {
             let Some((name, path)) = work.sources.pop_front() else { break };
             match Prepared::read(sys, name.clone(), &path, &work.envelope) {
@@ -383,36 +382,30 @@ impl Installer {
         let old_digest = sys.read_bytes(DECRYPTED).ok().map(|bytes| sha256::digest(&bytes));
         restart(sys)?;
         self.verification = Some(Verification {
-            deadline: Some(sys.monotonic() + VERIFY_S), old_time, old_digest,
+            deadline: sys.monotonic() + VERIFY_S, old_time, old_digest,
         });
         Ok(())
     }
 
-    fn verify(&mut self, sys: &impl Sys, sconfig: Option<u32>) -> io::Result<()> {
+    // On the device mi_thermald writes decrypt.txt from the base file
+    // (thermal-normal.conf) whatever the scene: at start, about 30 s later, and
+    // whenever a file in the override directory changes. A scene's own SIC
+    // section (e.g. MGAME-SIC-BAT) never appears there. All files go through
+    // the same loader, so OUC's thresholds in any fresh dump prove that the
+    // directory, label and encoding are accepted.
+    fn verify(&mut self, sys: &impl Sys) -> io::Result<()> {
         let now = sys.monotonic();
         self.status.checked_ts = Some(sys.now() as u64);
-        let scene = stock::scene_name(sys, sconfig);
-        let unverifiable = scene.as_ref()
-            .is_some_and(|name| self.expected.get(name).map_or(true, |file| file.sic.is_empty()));
         let dump = sys.read(DECRYPTED);
         let time = sys.mtime(DECRYPTED);
         let digest = dump.as_ref().map(|text| sha256::digest(text.as_bytes()));
-        let verify = self.verification.as_mut().expect("verification pending");
-        if unverifiable {
-            // Keep the current dump as the baseline: after the scene changes,
-            // mi_thermald must write a fresh dump showing OUC values.
-            *verify = Verification { deadline: None, old_time: time, old_digest: digest };
-            return Ok(());
-        }
-        let deadline = *verify.deadline.get_or_insert(now + VERIFY_S);
+        let verify = self.verification.as_ref().expect("verification pending");
+        let deadline = verify.deadline;
         let fresh = time != verify.old_time
             || verify.old_digest.as_ref().map_or(true, |old| digest.as_ref() != Some(old));
         if let Some(dump) = dump.filter(|_| fresh) {
             let conf = Conf::parse(&dump);
-            if let Some(expected) = self.expected.iter()
-                .filter(|(name, _)| scene.as_ref().map_or(true, |current| current == *name))
-                .find_map(|(_, file)| matches_sic(&conf, &file.sic).then_some(file))
-            {
+            if let Some(expected) = self.expected.values().find(|file| matches_sic(&conf, &file.sic)) {
                 self.status.key = expected.encoding.key_number();
                 self.status.state = State::Verified;
                 self.verification = None;
@@ -421,7 +414,7 @@ impl Installer {
             }
         }
         if now >= deadline {
-            Err(invalid("10 秒内未在当前场景读到 OUC 的 SIC 阈值，撤回温控覆盖"))
+            Err(invalid("40 秒内未在 mi_thermald 的导出中读到 OUC 的 SIC 阈值，撤回温控覆盖"))
         } else {
             Ok(())
         }
@@ -505,86 +498,90 @@ mod tests {
         assert!(!remove_all(&sys, &mut events).unwrap());
     }
 
-    #[test]
-    fn verification_uses_fresh_trig_in_the_current_sic_section() {
-        let sys = FakeSys::default();
-        let mut installer = Installer::default();
-        let mut events = EventLog::load(&sys);
-        for (name, header) in [("thermal-first.conf", "TEST_FIRST"), ("thermal-other.conf", "TEST_OTHER")] {
-            let stock = format!(
-                "[{header}]\nalgo_type sic\nsensor VIRTUAL-SENSOR0\ndevice thermal_fcc_override\n\
-                 polling 1100\nproportion 1\ntrig 20000 30000\nclr 19000 29000\ntarget 30000 42000\n\
-                 ks 2 3\nki 1 2\nkc 1 2\nmax 9000 6000\nmin 7000 3000\n"
-            );
-            sys.put(&format!("/odm/etc/{name}"), stock);
-        }
-        sys.put("/odm/etc/thermal-map.conf", "[1:thermal-first.conf]\n");
-        sys.put(DECRYPTED, "[TEST_FIRST]\ntrig 15000 38000 40500 42500 44000 45500 46000 46500\n");
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
-        assert_eq!(installer.status().state, State::Pending);
-        sys.time.set(1);
-        sys.put(DECRYPTED, "[TEST_OTHER]\ntrig 15000 38000 40500 42500 44000 45500 46000 46500\n");
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
-        assert_eq!(installer.status().state, State::Pending);
-        sys.time.set(2);
-        sys.put(DECRYPTED, "[TEST_FIRST]\ntrig 15000 38000 40500 42500 44000 45500 46000 46500\n");
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
-        assert_eq!(installer.status().state, State::Verified);
-        sys.time.set(63);
-        sys.put(&format!("{OVERRIDE_DIR}/thermal-first.conf"), b"external");
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
-        assert_eq!(installer.status().state, State::Pending);
-        sys.time.set(74);
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
-        assert_eq!(installer.status().state, State::Failed);
-        assert_eq!(sys.read(&format!("{OVERRIDE_DIR}/thermal-first.conf")).as_deref(), Some("external"));
+    const OUC_TRIG: &str = "trig 15000 38000 40500 42500 44000 45500 46000 46500";
+
+    fn sic_file(header: &str) -> String {
+        format!(
+            "[{header}]\nalgo_type sic\nsensor VIRTUAL-SENSOR0\ndevice thermal_fcc_override\n\
+             polling 1100\nproportion 1\ntrig 20000 30000\nclr 19000 29000\ntarget 30000 42000\n\
+             ks 2 3\nki 1 2\nkc 1 2\nmax 9000 6000\nmin 7000 3000\n"
+        )
     }
 
-    fn scene_files() -> FakeSys {
+    // As on the device: the base file, a scene file with its own prefixed SIC
+    // section, a file without charging sections and an undecodable one.
+    // decrypt.txt shows the base file only.
+    fn device_like() -> FakeSys {
         let sys = FakeSys::default();
-        sys.put("/odm/etc/thermal-first.conf", "[TEST_FIRST]\nalgo_type sic\nsensor VIRTUAL-SENSOR0\n\
-            device thermal_fcc_override\npolling 1100\nproportion 1\ntrig 20000 30000\nclr 19000 29000\n\
-            target 30000 42000\nks 2 3\nki 1 2\nkc 1 2\nmax 9000 6000\nmin 7000 3000\n");
+        sys.put("/odm/etc/thermal-normal.conf", sic_file("SIC-BAT"));
+        sys.put("/odm/etc/thermal-mgame.conf", sic_file("MGAME-SIC-BAT"));
         sys.put("/odm/etc/thermal-phone.conf", "[OTHER]\nalgo_type virtual\nsensor X\n");
         sys.put("/odm/etc/thermal-locked.conf", b"\x01\x02 not decodable");
-        sys.put("/odm/etc/thermal-map.conf", "[1:thermal-first.conf]\n[5:thermal-phone.conf]\n");
-        sys.put(DECRYPTED, "[OTHER]\nalgo_type virtual\n");
+        sys.put("/odm/etc/thermal-map.conf", "[0:thermal-normal.conf]\n[5:thermal-phone.conf]\n[19:thermal-mgame.conf]\n");
+        sys.put(DECRYPTED, "[SIC-BAT]\ntrig 20000 30000\n");
         sys
     }
 
     #[test]
-    fn scene_without_sic_waits_for_a_patched_scene() {
-        let sys = scene_files();
+    fn base_dump_verifies_whatever_the_scene() {
+        let sys = device_like();
         let mut installer = Installer::default();
         let mut events = EventLog::load(&sys);
-        installer.tick(&sys, Desired::Enabled, Some(5), &mut events);
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        installer.tick(&sys, Desired::Enabled, &mut events);
         events.flush(&sys).unwrap();
         let log = sys.read("/data/adb/ouc/events.log").unwrap();
         assert!(log.contains("override_unreadable") && !log.contains("override_skipped"), "{log}");
-        sys.time.set(30);
-        installer.tick(&sys, Desired::Enabled, Some(5), &mut events);
         assert_eq!(installer.status().state, State::Pending);
-        sys.time.set(50);
-        sys.put(DECRYPTED, "[TEST_FIRST]\ntrig 15000 38000 40500 42500 44000 45500 46000 46500\n");
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
+        assert!(sys.exists(&format!("{OVERRIDE_DIR}/thermal-mgame.conf")));
+        // mi_thermald rewrites the base dump with OUC's thresholds; the scene's
+        // MGAME-SIC-BAT section never appears in it.
+        sys.time.set(1);
+        sys.put(DECRYPTED, format!("[SIC-BAT]\n{OUC_TRIG}\n"));
+        installer.tick(&sys, Desired::Enabled, &mut events);
         assert_eq!(installer.status().state, State::Verified);
     }
 
     #[test]
-    fn patched_scene_after_waiting_still_needs_a_fresh_dump() {
-        let sys = scene_files();
+    fn stock_dump_fails_after_the_window_and_rolls_back() {
+        let sys = device_like();
         let mut installer = Installer::default();
         let mut events = EventLog::load(&sys);
-        installer.tick(&sys, Desired::Enabled, Some(5), &mut events);
-        installer.tick(&sys, Desired::Enabled, Some(5), &mut events);
-        sys.time.set(31);
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        // A fresh dump that still shows stock thresholds proves nothing.
+        sys.time.set(1);
+        sys.put(DECRYPTED, "[SIC-BAT]\ntrig 20000 30000\nclr 19000 29000\n");
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        sys.time.set(39);
+        installer.tick(&sys, Desired::Enabled, &mut events);
         assert_eq!(installer.status().state, State::Pending);
         sys.time.set(41);
-        installer.tick(&sys, Desired::Enabled, Some(1), &mut events);
+        installer.tick(&sys, Desired::Enabled, &mut events);
         assert_eq!(installer.status().state, State::Failed);
-        assert!(!sys.exists(&format!("{OVERRIDE_DIR}/thermal-first.conf")));
+        assert!(!sys.exists(&format!("{OVERRIDE_DIR}/thermal-normal.conf")));
+        assert!(!sys.exists(&format!("{OVERRIDE_DIR}/thermal-mgame.conf")));
         assert!(!sys.exists(LIST));
+    }
+
+    #[test]
+    fn changed_override_reinstalls_and_needs_a_fresh_dump() {
+        let sys = device_like();
+        let mut installer = Installer::default();
+        let mut events = EventLog::load(&sys);
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        sys.time.set(1);
+        sys.put(DECRYPTED, format!("[SIC-BAT]\n{OUC_TRIG}\n"));
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert_eq!(installer.status().state, State::Verified);
+        sys.time.set(63);
+        sys.put(&format!("{OVERRIDE_DIR}/thermal-normal.conf"), b"external");
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert_eq!(installer.status().state, State::Pending);
+        // The dump still carries OUC values from before, but it is stale.
+        sys.time.set(104);
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert_eq!(installer.status().state, State::Failed);
+        assert_eq!(sys.read(&format!("{OVERRIDE_DIR}/thermal-normal.conf")).as_deref(), Some("external"));
     }
 }

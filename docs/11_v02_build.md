@@ -29,7 +29,7 @@ CI 运行 47307503271（main，提交 19028b7）：
 
 审查后修改：
 
-1. 当前场景的配置文件没有 SIC 充电段（如 phone、camera、navigation、highfps）时，原逻辑 10 秒后会判失败并撤回全部覆盖。现在改为等待切到有 SIC 段的场景；切过去后仍要求 mi_thermald 写出新的 `decrypt.txt`，10 秒内看不到 OUC 数值就回滚。
+1. ~~当前场景没有 SIC 段时等待切换场景~~（已被真机结果取代，见下文 §5）。
 2. 只在 `init.svc.mi_thermald=running` 时重启 mi_thermald。避免卸载脚本在开机早期（post-fs-data）把它提前拉起；`getprop` 失败时照常重启。
 3. 无法解密的温控文件（boost、region-map、gl/in 的 chg-only）合并成一条信息事件，不再每个文件一条警告。
 4. 事件日志只记录进入或离开闭环，不再记录「调节 / 保持 / 满速」之间和限制因素之间的来回切换（这些在实时状态里看）。

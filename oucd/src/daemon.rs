@@ -126,7 +126,7 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
         } else {
             Desired::Enabled
         };
-        installer.tick(sys, desired, scene.sconfig, &mut events);
+        installer.tick(sys, desired, &mut events);
         let observed = Observation::new(&output, &scene, charger, installer.status().state);
         observed.log(sys, &mut events, previous.as_ref());
         previous = Some(observed);

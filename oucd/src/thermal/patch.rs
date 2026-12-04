@@ -236,7 +236,11 @@ pub fn apply(text: &str, file: &str, envelope: &Envelope) -> io::Result<Option<P
                     let resized = resize_gain(gain, &stock.target, &s.target);
                     change(&mut changes, section, key, join(&resized));
                 }
-                sic.push(SicMarker { section: section.name.to_owned(), trig: s.trig.clone() });
+                // A marker proves mi_thermald loaded OUC's file only if the stock
+                // dump cannot show the same thresholds.
+                if stock.trig != s.trig {
+                    sic.push(SicMarker { section: section.name.to_owned(), trig: s.trig.clone() });
+                }
             }
         }
     }
@@ -307,6 +311,24 @@ mod tests {
         let game = apply(&stock, "thermal-test-game.conf", &envelope).unwrap().unwrap();
         assert_eq!(game.sic[0].trig[0], 13500);
         assert!(game.text.contains("target 0 38500"));
+    }
+
+    #[test]
+    fn sic_marker_only_where_trig_changes() {
+        let envelope = Envelope::parse(BUNDLED.as_bytes()).unwrap();
+        let ouc = &envelope.select("thermal-test.conf").sic;
+        let line = |values: &[i32]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+        let same = format!(
+            "[S]\r\nalgo_type sic\r\nsensor VIRTUAL-SENSOR0\r\ndevice thermal_fcc_override\r\npolling 2500\r\n\
+             proportion 3\r\ntrig {}\r\nclr {}\r\ntarget {}\r\nks 0 0 1 1 1 1 1 1\r\nki 0 0 1 1 1 1 1 1\r\n\
+             kc 0 0 1 1 1 1 1 1\r\nmax 8000 8000 8000 7000 6000 3000 1000 600\r\n\
+             min 8000 8000 6000 5000 2500 2000 1000 600\r\n",
+            line(&ouc.trig), line(&ouc.clr), line(&ouc.target),
+        );
+        let patched = apply(&same, "thermal-test.conf", &envelope).unwrap();
+        assert!(patched.map_or(true, |p| p.sic.is_empty()), "stock trig equal to OUC's is no proof");
+        let changed = apply(SIC, "thermal-test.conf", &envelope).unwrap().unwrap();
+        assert_eq!(changed.sic.len(), 1);
     }
 
     #[test]

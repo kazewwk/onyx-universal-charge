@@ -118,7 +118,7 @@ L2  oucd 闭环：多温度 + 预测 + 场景，经 ichg_limit 投「只降不�
 - 属主、权限、SELinux 标签从目录复制（预期 `root:system 0644 u:object_r:thermal_data_file:s0`，待实测）。
 - 已有的同名文件（其他模块留下的）先备份到 `/data/adb/ouc/backup/thermal_config/`，并在事件和 WebUI 里提示。
 - 登记 `/data/adb/ouc/thermal_installed.list`：文件名、sha256、原厂来源 sha256、写入时间。
-- 生效：`setprop ctl.restart mi_thermald`（服务名以 `init.mi_thermald.rc` 为准）。重启后 10 s 内读 `/data/vendor/thermal/decrypt.txt`，确认当前场景的 SIC 段已是 OUC 数值；不是就整体回滚，`oucd` 退到「只降」模式（相当于原厂上限 + OUC 压低）。
+- 生效：`setprop ctl.restart mi_thermald`（服务名以 `init.mi_thermald.rc` 为准）。重启后 40 s 内读 `/data/vendor/thermal/decrypt.txt`，确认其中的 SIC 段已是 OUC 数值；不是就整体回滚。真机实测（2026-12-04）：mi_thermald 只把基础文件 thermal-normal.conf 导出到 `decrypt.txt`，与当前场景无关；重启后约 0.6 s 和 30 s 各写一次，覆盖目录里文件变化时也会立即重新加载并导出。场景文件自己的 SIC 段（如 `MGAME-SIC-BAT`）不会出现在导出里，所以校验看任一已安装文件的 OUC 阈值即可（各文件走同一个加载路径），`oucd` 退到「只降」模式（相当于原厂上限 + OUC 压低）。
 
 ### 6.2 兜底曲线数值（初值，待实测微调）
 

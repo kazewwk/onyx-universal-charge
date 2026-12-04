@@ -387,12 +387,14 @@ impl Installer {
         Ok(())
     }
 
-    // On the device mi_thermald writes decrypt.txt from the base file
-    // (thermal-normal.conf) whatever the scene: at start, about 30 s later, and
-    // whenever a file in the override directory changes. A scene's own SIC
-    // section (e.g. MGAME-SIC-BAT) never appears there. All files go through
-    // the same loader, so OUC's thresholds in any fresh dump prove that the
-    // directory, label and encoding are accepted.
+    // decrypt.txt holds the last file mi_thermald decrypted. On the device that
+    // is the base file thermal-normal.conf about 0.6 s and 30 s after a start
+    // and whenever a file in the override directory changes, and the scene
+    // file only after an sconfig switch. So it usually does not show the
+    // current scene's own SIC section (e.g. MGAME-SIC-BAT for sconfig 19).
+    // All files go through the same loader, so OUC's thresholds for any
+    // installed file in a fresh dump prove that the directory, label and
+    // encoding are accepted.
     fn verify(&mut self, sys: &impl Sys) -> io::Result<()> {
         let now = sys.monotonic();
         self.status.checked_ts = Some(sys.now() as u64);
@@ -514,7 +516,7 @@ mod tests {
 
     // As on the device: the base file, a scene file with its own prefixed SIC
     // section, a file without charging sections and an undecodable one.
-    // decrypt.txt shows the base file only.
+    // After the restart decrypt.txt shows the base file.
     fn device_like() -> FakeSys {
         let sys = FakeSys::default();
         sys.put("/odm/etc/thermal-normal.conf", sic_file("SIC-BAT"));
@@ -539,7 +541,7 @@ mod tests {
         assert_eq!(installer.status().state, State::Pending);
         assert!(sys.exists(&format!("{OVERRIDE_DIR}/thermal-mgame.conf")));
         // mi_thermald rewrites the base dump with OUC's thresholds; the scene's
-        // MGAME-SIC-BAT section never appears in it.
+        // MGAME-SIC-BAT section is not in it.
         sys.time.set(1);
         sys.put(DECRYPTED, format!("[SIC-BAT]\n{OUC_TRIG}\n"));
         installer.tick(&sys, Desired::Enabled, &mut events);

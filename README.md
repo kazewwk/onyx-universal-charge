@@ -2,7 +2,7 @@
 
 面向 **Redmi Turbo 4 Pro / POCO F7（代号 onyx，骁龙 8s Gen 4 / SM8735）** 的充电优化模块，需要 SukiSU（支持 KPM）。
 
-> **当前状态：v0.2.0 已在 CI 上编译并通过 35 项 Rust 单元测试和 62 项脚本场景测试，尚未上手机。** 所有提速说法都是按源码和原厂配置推算的**估算**，以手机实测为准。
+> **当前状态：v0.2.0 已在维护者手机上运行**：温控覆盖安装与校验、投票接口、后台清理、恢复原厂 / 停用 / 卸载回滚都已在真机确认（[11_v02_build.md §5](docs/11_v02_build.md)）。**各类快充充电器的实际充电还没测**，所有提速说法仍是按源码和原厂配置推算的**估算**，以实测为准。
 > v0.1.2（只有第三方快充 Buck 提升）已在维护者手机上运行；v0.1.3 修复了从最近任务清理管理器后守护进程被一起结束的问题，以及 v0.1.2 因误读 `input_suspend` 而从未真正提升的问题（v0.2 都已包含），见 [05_verification.md](docs/05_verification.md)。
 
 ## v0.2 做什么：智能充电温控
@@ -62,7 +62,7 @@ OUC 不写任何分区。兜底曲线只放在 `/data/vendor/thermal/config/`，
 |---|---|---|
 | v0.1 | 第三方快充 Buck 提升（KPM） | 已交付：[06_delivery.md](docs/06_delivery.md) |
 | v0.2 设计 | 瓶颈分析、分层架构、控制律、接口契约 | 完成：[10_thermal_design.md](docs/10_thermal_design.md) |
-| v0.2 实现 | Rust 守护进程 `oucd`、配置补丁器、模块脚本、WebUI、CI | CI 通过（35 项 Rust 测试、62 项场景）：[11_v02_build.md](docs/11_v02_build.md) |
+| v0.2 实现 | Rust 守护进程 `oucd`、配置补丁器、模块脚本、WebUI、CI | CI 通过（37 项 Rust 测试、62 项场景），已上手机（快充实充待测）：[11_v02_build.md](docs/11_v02_build.md) |
 | v0.2 手机验证 | 采集、安装、回滚、各协议充电观察 | 待手机连接，检查脚本 `tools/verify/v02_check.sh` |
 
 ## 目录

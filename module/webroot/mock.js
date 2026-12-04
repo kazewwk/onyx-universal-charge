@@ -77,7 +77,7 @@
     const taper = s.soc >= config.soc_taper.start ? config.soc_taper.delta_c : 0;
     const sets = { batt: p.batt - taper, skin: p.skin, conn: p.conn, chg: p.chg };
     const mode = config.mode;
-    const offset = mode === "balanced" ? -2 : 0;
+    const adj = (id, v) => (mode === "balanced" ? v - 2 : mode === "aggressive" ? Math.max(v, Math.min(v + 2, config.hard[id] - 2)) : v);
 
     const I = s.ibat / 1000;
     const load = scene === "game" ? 4 : scene === "screen_on" ? 1.5 : 0;
@@ -104,7 +104,7 @@
     let worst = Infinity, lim = "none";
     for (const id in sets) {
       const pred = s.T[id] + rate(id) * 1.5;
-      const e = sets[id] + offset - pred;
+      const e = adj(id, sets[id]) - pred;
       if (e < worst) { worst = e; lim = id; }
     }
     const prevState = s.state, prevLim = s.limiter;

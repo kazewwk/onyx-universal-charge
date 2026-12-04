@@ -26,6 +26,7 @@ const STATE = {
 };
 const MODE_DESC = {
   smart: "按场景目标温度闭环调节：温度有余量就尽量快，接近目标提前减流。",
+  aggressive: "所有目标温度提高 2 ℃，但至少比硬上限低 2 ℃。驱动在电池 48 ℃ 以上才降流，硬上限不变。更快、更热，适合息屏放桌上充电。",
   balanced: "所有目标温度降低 2 ℃。更凉、略慢，适合夏天或长时间插电。",
   stock: "OUC 不调节：撤掉兜底曲线和限流投票，充电完全按原厂。监控数据照常显示。",
 };
@@ -671,7 +672,7 @@ function paintDiag(s) {
   const ovName = { verified: "已生效并校验", pending: "等待校验", failed: "校验失败，已回滚", removed: "未安装", disabled: "已撤掉" }[o.state] || o.state;
   const items = [
     ["守护进程", (d.state === "running" ? "运行中" : "未运行") + (d.pid ? " · pid " + d.pid : "")],
-    ["版本", d.version], ["运行时长", up], ["工作模式", { smart: "智能", balanced: "均衡", stock: "原厂" }[s.mode] || s.mode],
+    ["版本", d.version], ["运行时长", up], ["工作模式", { aggressive: "激进", smart: "智能", balanced: "均衡", stock: "原厂" }[s.mode] || s.mode],
     ["兜底曲线", (ovName || "—") + (Number.isFinite(o.files) ? " · " + o.files + " 个文件" : "")],
     ["原厂温控档位", s.control && Number.isFinite(s.control.stock_level) ? String(s.control.stock_level) : "—"],
     ["mi_thermald 场景", Number.isFinite(sc.sconfig) ? String(sc.sconfig) : "—"],

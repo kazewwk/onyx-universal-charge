@@ -59,7 +59,7 @@ fn dispatch(sys: &RealSys, args: &[&str]) -> io::Result<Response> {
             restore(sys)?;
             Ok(json!({"ok": true, "config": Config::load(sys)?}).into())
         }
-        ["mode", mode @ ("smart" | "balanced")] => update_config(sys, || Config::load(sys)?.set(&[&format!("mode={mode}")])),
+        ["mode", mode @ ("aggressive" | "smart" | "balanced")] => update_config(sys, || Config::load(sys)?.set(&[&format!("mode={mode}")])),
         ["cooler", cooler @ ("on" | "off" | "auto")] => update_config(sys, || Config::load(sys)?.set(&[&format!("cooler={cooler}")])),
         ["bypass", enabled @ ("on" | "off")] => {
             let field = if *enabled == "on" { "bypass.enabled=1" } else { "bypass.enabled=0" };

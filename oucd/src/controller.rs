@@ -141,11 +141,18 @@ fn taper_active(cfg: &Config, soc: Option<i32>) -> bool {
     cfg.soc_taper.delta_c > 0.0 && soc.is_some_and(|value| value >= cfg.soc_taper.start)
 }
 
+/// Effective targets. Aggressive raises every target 2 °C but keeps it at
+/// least 2 °C under its hard limit, so the guard still has room.
 pub fn targets(cfg: &Config, scene: SceneId, soc: Option<i32>) -> [f64; 4] {
     let p = cfg.profile(scene);
-    let offset = if cfg.mode == Mode::Balanced { 2.0 } else { 0.0 };
+    let hard = hard_limits(cfg);
+    let shift = |target: f64, hard: f64| match cfg.mode {
+        Mode::Balanced => target - 2.0,
+        Mode::Aggressive => (target + 2.0).min(hard - 2.0).max(target),
+        _ => target,
+    };
     let taper = if taper_active(cfg, soc) { cfg.soc_taper.delta_c } else { 0.0 };
-    [p.batt - offset - taper, p.chg - offset, p.conn - offset, p.skin - offset]
+    [shift(p.batt, hard[0]) - taper, shift(p.chg, hard[1]), shift(p.conn, hard[2]), shift(p.skin, hard[3])]
 }
 
 pub fn hard_limits(cfg: &Config) -> [f64; 4] {
@@ -562,5 +569,17 @@ mod tests {
         let cfg = Config::default().set(&["mode=balanced"]).unwrap();
         assert_eq!(targets(&cfg, SceneId::ScreenOn, Some(85)), [36.0, 48.0, 43.0, 39.0]);
         assert_eq!(targets(&cfg, SceneId::ScreenOn, Some(84)), [38.0, 48.0, 43.0, 39.0]);
+    }
+
+    #[test]
+    fn aggressive_raises_targets_but_stays_under_hard_limits() {
+        let cfg = Config::default().set(&["mode=aggressive"]).unwrap();
+        assert_eq!(targets(&cfg, SceneId::ScreenOn, Some(50)), [42.0, 52.0, 47.0, 43.0]);
+        let hard = hard_limits(&cfg);
+        for scene in [SceneId::ScreenOff, SceneId::ScreenOn, SceneId::Game, SceneId::Cooler] {
+            for (t, h) in targets(&cfg, scene, Some(50)).into_iter().zip(hard) {
+                assert!(t <= h - 2.0, "{scene:?}: {t} vs {h}");
+            }
+        }
     }
 }

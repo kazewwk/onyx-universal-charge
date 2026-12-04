@@ -24,6 +24,7 @@ const BYPASS_SOC: [i32; 2] = [10, 80];
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
+    Aggressive,
     Smart,
     Balanced,
     Stock,
@@ -193,7 +194,7 @@ impl Config {
                     json!(apps)
                 }
                 Value::String(_) => match (path, raw) {
-                    ("mode", "smart" | "balanced" | "stock") | ("cooler", "on" | "off" | "auto") => json!(raw),
+                    ("mode", "aggressive" | "smart" | "balanced" | "stock") | ("cooler", "on" | "off" | "auto") => json!(raw),
                     _ => return Err(bad()),
                 },
                 Value::Bool(_) => match raw {

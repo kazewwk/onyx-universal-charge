@@ -151,7 +151,7 @@
     <div class="card">
       <h2>工作模式</h2>
       <div class="seg" id="mode-seg" style="margin-top:10px">
-        <button data-mode="smart">智能</button><button data-mode="balanced">均衡</button><button data-mode="stock">原厂</button>
+        <button data-mode="aggressive">激进</button><button data-mode="smart">智能</button><button data-mode="balanced">均衡</button><button data-mode="stock">原厂</button>
       </div>
       <p class="mode-desc" id="mode-desc"></p>
     </div>
@@ -203,15 +203,25 @@
     </div>
 
     <div class="card">
-      <h2>第三方快充提升（Buck）</h2>
-      <p class="sub">v0.1 功能：PD 固定档、QC2、QC3 A 类在原厂上限内提高默认电流。</p>
+      <h2>第三方快充提升</h2>
+      <p class="sub">PD 固定档、QC2、QC3 A 类走 Buck 通路：把原厂默认电流抬到下面的上限（不超过硬件额定），温控照常在它下方调节。小米快充和 PPS 走原厂电荷泵策略，不受这里影响。</p>
       <div class="row" style="padding:6px 0">
-        <div class="grow"><div class="title">自动优化</div><div class="desc" id="boost-desc">—</div></div>
-        <label class="switch"><input type="checkbox" id="boost-enable"><span></span></label>
+        <div class="grow"><div class="title">启用</div><div class="desc" id="boost-desc">—</div></div>
+        <label class="switch"><input type="checkbox" data-key="boost.enabled"><span></span></label>
       </div>
-      <div class="kv"><span>最高档位</span>
-        <select id="boost-tier"><option value="2">满档</option><option value="1">中档</option></select>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">PD 固定档</div><div class="desc">第三方 PD 充电器的 9 V 档</div></div>
+        <label class="switch"><input type="checkbox" data-key="boost.pd"><span></span></label>
       </div>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">QC2</div></div>
+        <label class="switch"><input type="checkbox" data-key="boost.qc2"><span></span></label>
+      </div>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">QC3 A 类</div><div class="desc">QC3 B 类走电荷泵，不在此列</div></div>
+        <label class="switch"><input type="checkbox" data-key="boost.qc3"><span></span></label>
+      </div>
+      <div id="boost-fields"></div>
     </div>
 
     <div class="card danger-zone">

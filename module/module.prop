@@ -1,6 +1,6 @@
 id=ouc
-name=OUC 智能充电温控
-version=v0.2.0
-versionCode=200
+name=OUC 充电优化（温控 + 快充提升）
+version=v0.3.0
+versionCode=300
 author=OUC contributors
 description=智能充电温控，按电池、机身、充电芯片和 USB 接口温度动态调节电流，支持息屏、亮屏、游戏与散热器场景，保留原有第三方协议 Buck 优化。

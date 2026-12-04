@@ -3,10 +3,10 @@
 
 OUC_MODULE=${0%/*}
 . "$OUC_MODULE/bin/ouc-common.sh"
-. "$OUC_MODULE/bin/ouc-lifecycle.sh"
 
 guard=/data/adb/post-fs-data.d/ouc-thermal-guard.sh
 restored=1
+# Withdraws the votes, the boost lease and the thermal overrides.
 if [ -x "$OUC_MODULE/bin/oucd" ]; then
     "$OUC_MODULE/bin/oucd" restore || restored=0
 elif [ -s "$OUC_DIR/thermal_installed.list" ]; then
@@ -33,16 +33,14 @@ if IFS= read -r supervisor_pid 2>/dev/null < "$OUC_DIR/oucd-supervisor.pid" &&
         tries=$((tries + 1))
     done
 fi
-if [ "$restored" -eq 1 ]; then
-    rm -f "$guard" || restored=0
-fi
 
-ouc_control_lock || exit 1
-ouc_defaults
-ouc_disable || exit 1
+# The KPM restores stock values on lease expiry anyway; say so explicitly and
+# unload it.
+ouc_kpm_control off 2>/dev/null || :
+ouc_kpm_unload || :
+
 if [ "$restored" -eq 1 ]; then
-    rm -rf /data/adb/ouc
-else
-    printf '%s\n' '温控回滚未完成，已保留开机回滚脚本和覆盖登记。' >&2
-    exit 1
+    rm -f "$guard" && rm -rf /data/adb/ouc && exit 0
 fi
+printf '%s\n' '温控回滚未完成，已保留开机回滚脚本和覆盖登记。' >&2
+exit 1

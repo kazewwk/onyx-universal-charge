@@ -38,4 +38,4 @@ if ! mkdir -p "$guard_dir" || ! cp "$MODPATH/etc/ouc-thermal-guard.sh" "$guard_t
     rm -f "$guard_tmp"
     abort '无法安装开机温控回滚脚本。'
 fi
-ui_print 'OUC 安装完成。智能充电温控将在开机后启动。'
+ui_print 'OUC 安装完成。充电温控与第三方快充提升将在开机后由 oucd 启动。'

@@ -19,6 +19,8 @@ exec 9>"$OUC_DIR/oucd-supervisor.lock" || exit 1
 ouc_flock 9 -n -x || exit 0
 
 pid_file=$OUC_DIR/oucd-supervisor.pid
+# A fresh start (boot or the WebUI button) clears an earlier give-up.
+rm -f "$OUC_DIR/oucd.gave_up"
 child=
 stop_supervisor() {
     trap '' TERM INT
@@ -60,6 +62,7 @@ while :; do
 
     if [ "$count" -ge 5 ]; then
         ouc_log 'oucd 在 10 分钟内异常退出 5 次，恢复原厂策略并停止重启' || :
+        : > "$OUC_DIR/oucd.gave_up" || :
         "$binary" restore 9>&- || ouc_log 'oucd 自动恢复原厂策略失败' || :
         exit 1
     fi

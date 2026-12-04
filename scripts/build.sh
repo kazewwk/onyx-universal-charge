@@ -32,7 +32,7 @@ cp -- "$OUCD_BIN" "$staging/module/bin/oucd"
 cp -- "$repo/kpm/ouc.kpm" "$staging/ouc.kpm"
 cp -- "$staging/ouc.kpm" "$staging/module/ouc.kpm"
 chmod 0755 "$staging/module/"*.sh "$staging/module/bin/"*.sh "$staging/module/etc/"*.sh "$staging/module/bin/oucd"
-zip_name=ouc-v0.2.0.zip
+zip_name=ouc-v0.3.0.zip
 
 (
     cd -- "$staging/module"

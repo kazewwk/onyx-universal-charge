@@ -36,17 +36,16 @@ if [ -x "$OUC_MODULE/bin/oucd" ] && oucd_status=$("$OUC_MODULE/bin/oucd" ctl sta
     [ -z "$oucd_power" ] || oucd_power="$oucd_power mW"
     printf '智能温控 %s · 输入功率 %s · 限制因素 %s\n' \
         "${oucd_state:-—}" "${oucd_power:-—}" "${oucd_limiter:-—}"
+    # Boost (KPM lease): first "lease" / "reason" after "kpm".
+    kpm_part=${oucd_status#*\"kpm\":}
+    if [ "$kpm_part" != "$oucd_status" ]; then
+        boost_lease=${kpm_part#*\"lease\":}
+        boost_lease=${boost_lease%%[,\}]*}
+        boost_reason=${kpm_part#*\"reason\":\"}
+        boost_reason=${boost_reason%%\"*}
+        [ "$boost_lease" = true ] && boost_state='正在提升' || boost_state='未提升'
+        printf '快充提升 %s · %s\n' "$boost_state" "${boost_reason:-—}"
+    fi
+else
+    printf '%s\n' 'oucd 未运行或无响应。'
 fi
-
-ouc_find_conn_temp "$OUC_SYS"
-ouc_collect
-ouc_state='原厂策略'
-if ouc_load_config && ouc_cached_status; then
-    case $status_line in
-        *'"active":true,'*) ouc_state='OUC 已介入' ;;
-    esac
-fi
-printf 'OUC %s\n类型 %s · SOC %s%% · 电池温度 %s × 0.1 ℃\nVBUS %s µV · IBUS %s µA · 接口 %s m℃\n温控档位 %s\n输入 %s\n电池 %s\n' \
-    "$ouc_state" "${real_type:-—}" "${capacity:-—}" "${batt_temp:-—}" \
-    "${vbus_uv:-—}" "${ibus_ua:-—}" "${conn_temp:-—}" "${wired_ctrl_limit:-—}" \
-    "${iin_limit:-—}" "${ichg_limit:-—}"

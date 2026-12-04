@@ -10,9 +10,10 @@
     hard: { batt: [40, 46], skin: [40, 46], conn: [42, 52], chg: [45, 60] },
     soc_taper: { start: [70, 100], delta_c: [0, 5] },
     bypass: { soc_min: [10, 80] },
+    boost: { pd_in_ma: [500, 2000], pd_chg_ma: [500, 3600], qc2_in_ma: [500, 1600], qc2_chg_ma: [500, 3600], qc3_in_ma: [500, 2000] },
   };
   const DEFAULTS = {
-    v: 2,
+    v: 3,
     mode: "smart",
     profiles: {
       screen_off: { batt: 42, skin: 44, conn: 46, chg: 52, max_ma: 13500 },
@@ -25,7 +26,7 @@
     game_apps: ["com.miHoYo.Yuanshen", "com.tencent.tmgp.sgame", "com.tencent.ig"],
     cooler: "auto",
     bypass: { enabled: false, only_game: true, soc_min: 20 },
-    boost: { enabled: true, pd: true, qc2: true, qc3: true, tier_max: 2 },
+    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 2000, pd_chg_ma: 3600, qc2_in_ma: 1600, qc2_chg_ma: 3600, qc3_in_ma: 2000 },
   };
   const config = JSON.parse(JSON.stringify(DEFAULTS));
   const LABEL = { batt: "电池", conn: "USB 接口", chg: "充电芯片", skin: "机身" };
@@ -77,7 +78,8 @@
     const taper = s.soc >= config.soc_taper.start ? config.soc_taper.delta_c : 0;
     const sets = { batt: p.batt - taper, skin: p.skin, conn: p.conn, chg: p.chg };
     const mode = config.mode;
-    const offset = mode === "balanced" ? -2 : 0;
+    // Same rule as oucd: balanced -2 ℃; aggressive +2 ℃ but at least 2 ℃ under the hard limit.
+    const adj = (id, v) => (mode === "balanced" ? v - 2 : mode === "aggressive" ? Math.max(v, Math.min(v + 2, config.hard[id] - 2)) : v);
 
     const I = s.ibat / 1000;
     const load = scene === "game" ? 4 : scene === "screen_on" ? 1.5 : 0;
@@ -104,7 +106,7 @@
     let worst = Infinity, lim = "none";
     for (const id in sets) {
       const pred = s.T[id] + rate(id) * 1.5;
-      const e = sets[id] + offset - pred;
+      const e = adj(id, sets[id]) - pred;
       if (e < worst) { worst = e; lim = id; }
     }
     const prevState = s.state, prevLim = s.limiter;
@@ -156,7 +158,8 @@
     const r = s.history[s.history.length - 1];
     const p = config.profiles[s.scene];
     const taper = r.soc >= config.soc_taper.start ? config.soc_taper.delta_c : 0;
-    const sets = { batt: p.batt - taper, skin: p.skin, conn: p.conn, chg: p.chg };
+    const m = config.mode, adj = (id, v) => +(m === "balanced" ? v - 2 : m === "aggressive" ? Math.max(v, Math.min(v + 2, config.hard[id] - 2)) : v).toFixed(1);
+    const sets = { batt: adj("batt", p.batt - taper), skin: adj("skin", p.skin), conn: adj("conn", p.conn), chg: adj("chg", p.chg) };
     const sensors = ["batt", "chg", "conn", "skin"].map((id) => ({
       id, label: LABEL[id], c: +s.T[id].toFixed(1), set: sets[id], hard: config.hard[id],
       rate: +rate(id).toFixed(2), pred: +(s.T[id] + rate(id) * 1.5).toFixed(1), ok: true,
@@ -180,7 +183,7 @@
       bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
       guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
       overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
-      kpm: { loaded: true, lease: false, tier: config.boost.tier_max },
+      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: true, lease: false, values: null, reason: "小米 MiPPS：原厂电荷泵策略，OUC 不提升" },
       events_seq: s.seq,
     };
   }

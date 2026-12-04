@@ -5,7 +5,6 @@
 
 const MOD = "/data/adb/modules/ouc";
 const OUCD = MOD + "/bin/oucd";
-const OUC_CTL = "/system/bin/sh " + MOD + "/bin/ouc-ctl.sh";
 const $ = (id) => document.getElementById(id);
 const SENSOR_ORDER = ["batt", "chg", "conn", "skin"];
 const SENSOR_NAME = { batt: "电池", chg: "充电芯片", conn: "USB 接口", skin: "机身" };
@@ -25,6 +24,7 @@ const STATE = {
   stopped: { cls: "serious", icon: "i-alert", text: "守护进程未运行" },
 };
 const MODE_DESC = {
+  aggressive: "所有目标温度提高 2 ℃，但至少比硬上限低 2 ℃。驱动在电池 48 ℃ 以上才降流，硬上限不变。更快、更热，适合息屏放桌上充电。",
   smart: "按场景目标温度闭环调节：温度有余量就尽量快，接近目标提前减流。",
   balanced: "所有目标温度降低 2 ℃。更凉、略慢，适合夏天或长时间插电。",
   stock: "OUC 不调节：撤掉兜底曲线和限流投票，充电完全按原厂。监控数据照常显示。",
@@ -458,6 +458,14 @@ const PROFILE_FIELDS = [
   { k: "max_ma", label: "最大电流", unit: "A", step: 500, scale: 1000, hint: "该场景 OUC 允许的最大电池电流；实际还受充电器和驱动限制。" },
 ];
 
+const BOOST_FIELDS = [
+  { k: "pd_in_ma", label: "PD 输入电流上限", hint: "9 V 下 2 A 约 18 W。不会超过充电器声明的档位电流。" },
+  { k: "pd_chg_ma", label: "PD 电池电流上限" },
+  { k: "qc2_in_ma", label: "QC2 输入电流上限" },
+  { k: "qc2_chg_ma", label: "QC2 电池电流上限" },
+  { k: "qc3_in_ma", label: "QC3 A 类输入电流上限", hint: "QC3 A 类的电池电流原厂已是 Buck 上限 3.6 A。" },
+];
+
 function slider(path, def) {
   const range = def.range;
   const wrap = el("div", "field");
@@ -508,6 +516,14 @@ function renderPolicy() {
   const bf = $("bypass-fields");
   bf.textContent = "";
   bf.appendChild(slider("bypass.soc_min", { label: "最低电量", unit: "%", step: 1, range: L.bypass.soc_min, hint: "电量低于此值时照常充电，不旁路。" }));
+
+  const xf = $("boost-fields");
+  xf.textContent = "";
+  if (L.boost && d.boost) {
+    for (const f of BOOST_FIELDS) {
+      if (L.boost[f.k]) xf.appendChild(slider(`boost.${f.k}`, Object.assign({ unit: "A", step: 100, scale: 1000, range: L.boost[f.k] }, f)));
+    }
+  }
   for (const box of document.querySelectorAll("#view-policy input[type=checkbox][data-key]")) box.checked = !!getPath(d, box.dataset.key);
 
   renderApps();
@@ -618,26 +634,17 @@ async function startDaemon() {
   }
 }
 
-/* ---------- boost (v0.1 shell control) ---------- */
-
-async function shellCtl(args, label) {
-  if (app.demo) { toast("演示模式：不执行 " + args); return; }
-  try {
-    await app.backend(OUC_CTL + " " + args);
-    toast(label);
-    poll();
-  } catch (e) {
-    toast("失败：" + e.message);
-  }
-}
+/* ---------- boost ---------- */
 
 function paintBoost(s) {
   const k = s.kpm;
-  const box = $("boost-enable");
-  if (document.activeElement !== box) box.checked = !!(k && k.loaded);
-  setText("boost-desc", !k ? "未开启" : k.loaded ? "内核补丁已加载" + (k.lease ? " · 正在提升" : " · 未提升（当前充电器或温度不适用）") : "未开启");
-  const sel = $("boost-tier");
-  if (document.activeElement !== sel && k && k.tier) sel.value = String(k.tier);
+  let text = "—";
+  if (k && !k.enabled) text = "未启用";
+  else if (k && !k.loaded) text = "内核补丁未加载";
+  else if (k && !k.hooked) text = "内核补丁未挂钩（签名不符，不做任何修改）";
+  else if (k && k.lease) text = "正在提升" + (k.reason ? " · " + k.reason : "");
+  else if (k) text = k.reason || "未提升";
+  setText("boost-desc", text);
 }
 
 /* ---------- log ---------- */
@@ -671,7 +678,7 @@ function paintDiag(s) {
   const ovName = { verified: "已生效并校验", pending: "等待校验", failed: "校验失败，已回滚", removed: "未安装", disabled: "已撤掉" }[o.state] || o.state;
   const items = [
     ["守护进程", (d.state === "running" ? "运行中" : "未运行") + (d.pid ? " · pid " + d.pid : "")],
-    ["版本", d.version], ["运行时长", up], ["工作模式", { smart: "智能", balanced: "均衡", stock: "原厂" }[s.mode] || s.mode],
+    ["版本", d.version], ["运行时长", up], ["工作模式", { aggressive: "激进", smart: "智能", balanced: "均衡", stock: "原厂" }[s.mode] || s.mode],
     ["兜底曲线", (ovName || "—") + (Number.isFinite(o.files) ? " · " + o.files + " 个文件" : "")],
     ["原厂温控档位", s.control && Number.isFinite(s.control.stock_level) ? String(s.control.stock_level) : "—"],
     ["mi_thermald 场景", Number.isFinite(sc.sconfig) ? String(sc.sconfig) : "—"],
@@ -759,8 +766,6 @@ function bind() {
   $("btn-revert").addEventListener("click", () => { app.draft = deepCopy(app.cfg); renderPolicy(); });
   armed($("btn-defaults"), "再点一次确认", () => command("参数已恢复默认", "config", "reset").then(() => { app.draft = deepCopy(app.cfg); renderPolicy(); }));
   armed($("btn-restore"), "再点一次确认", () => command("已恢复原厂", "restore"));
-  $("boost-enable").addEventListener("change", (e) => shellCtl(e.target.checked ? "enable" : "disable", e.target.checked ? "已开启 Buck 提升" : "已关闭 Buck 提升"));
-  $("boost-tier").addEventListener("change", (e) => shellCtl("set tier " + (e.target.value === "1" ? "1" : "2"), "最高档位已更新"));
   for (const b of $("ev-filters").children) b.addEventListener("click", () => {
     app.evFilter = b.dataset.f;
     for (const x of $("ev-filters").children) x.classList.toggle("accent", x === b);

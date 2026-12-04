@@ -5,10 +5,12 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::actuator::{self, Actuator};
+use crate::boost::{self, Boost};
 use crate::charger::{Charger, ChargerReader, Path, Proto};
-use crate::config::{self, Config, Mode, SceneId};
+use crate::config::{self, Config, Mode, Origin, SceneId};
 use crate::controller::{Controller, Input, Output, State, Vote};
 use crate::estimator::Estimator;
+use crate::kpm;
 use crate::scene::{Scene, SceneReader};
 use crate::sensors::{self, SensorId, SensorReader};
 use crate::status::{self, EventLog, Frame, Level, Publisher};
@@ -39,13 +41,17 @@ pub fn run(sys: &RealSys) -> io::Result<()> {
 
     let result = run_loop(sys);
     let released = actuator::release(sys);
+    let lease_off = kpm::off(sys);
     if STOP.load(Ordering::Relaxed) {
         if let Err(err) = released {
             eprintln!("退出时撤销充电投票失败：{err}");
         }
+        if let Err(err) = lease_off {
+            eprintln!("退出时撤销协议提升租约失败：{err}");
+        }
         Ok(())
     } else {
-        result.and(released)
+        result.and(released).and(lease_off)
     }
 }
 
@@ -65,6 +71,8 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
     let mut actuator = Actuator::default();
     let mut installer = Installer::default();
     let mut curves = CurveCache::default();
+    let mut eligibility = Boost::default();
+    let mut leases = kpm::Client::default();
     let mut previous: Option<Observation> = None;
     let mut vote_error = None;
     let mut publish_error = None;
@@ -91,8 +99,13 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
         let stamp = sys.mtime(config::FILE);
         if config_seen != Some(stamp) {
             config_seen = Some(stamp);
-            match Config::load(sys) {
-                Ok(loaded) => cfg = loaded,
+            match Config::load_origin(sys) {
+                Ok((loaded, origin)) => {
+                    if matches!(origin, Origin::Upgraded | Origin::Migrated) {
+                        migrate(sys, &mut events, &loaded, origin);
+                    }
+                    cfg = loaded;
+                }
                 Err(err) => events.add(sys, Level::Error, "config_invalid", format!("保留上次有效配置，{err}")),
             }
         }
@@ -117,6 +130,14 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
         let result = actuator.apply(sys, output.vote, (charger.online, charger.path), force, now);
         record_error(sys, &mut events, "actuator_error", "下发充电投票失败", result, &mut vote_error);
 
+        // The lease raises the Buck defaults; the votes above only lower them.
+        let decision = eligibility.decide(&boost::Input {
+            disabled, charger, batt_c: raw[SensorId::Batt as usize], state: output.state,
+            leased: leases.leased(now),
+        }, &cfg, now);
+        leases.tick(sys, &decision, !disabled && cfg.mode != Mode::Stock && cfg.boost.enabled, now);
+        let kpm_status = leases.report(&decision, cfg.boost.enabled, now);
+
         let desired = if disabled {
             Desired::Disabled
         } else if cfg.mode == Mode::Stock {
@@ -127,7 +148,7 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
             Desired::Enabled
         };
         installer.tick(sys, desired, &mut events);
-        let observed = Observation::new(&output, &scene, charger, installer.status().state);
+        let observed = Observation::new(&output, &scene, charger, installer.status().state, &kpm_status);
         observed.log(sys, &mut events, previous.as_ref());
         previous = Some(observed);
 
@@ -150,7 +171,7 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
                 },
             },
             guard: status::Guard { tripped: output.guard.is_some(), sensor: output.guard },
-            overrides: installer.status(), kpm: status::kpm(sys), events_seq: events.seq,
+            overrides: installer.status(), kpm: kpm_status, events_seq: events.seq,
         };
         let result = publisher.publish(sys, &frame, now);
         record_error(sys, &mut events, "status_error", "写入温控状态失败", result, &mut publish_error);
@@ -175,6 +196,18 @@ fn record_error(
             events.add(sys, Level::Error, code, format!("{operation}，{err}"));
         }
         *last = error;
+    }
+}
+
+// A v2 or migrated v0.1 config is written back once as v3 (the old v0.1
+// file stays). The new mtime makes the next tick reload it as current.
+fn migrate(sys: &impl Sys, events: &mut EventLog, cfg: &Config, origin: Origin) {
+    match cfg.save(sys) {
+        Ok(()) if origin == Origin::Migrated => {
+            events.add(sys, Level::Info, "config_migrated", "已迁移 v0.1 协议提升设置，配置升级为第 3 版");
+        }
+        Ok(()) => events.add(sys, Level::Info, "config_migrated", "配置已升级为第 3 版"),
+        Err(err) => events.add(sys, Level::Error, "config_invalid", format!("保存升级后的配置失败，{err}")),
     }
 }
 
@@ -211,6 +244,8 @@ struct Observation {
     guard: Option<SensorId>,
     overrides: install::State,
     reason: String,
+    boost: bool,
+    boost_reason: String,
 }
 
 // Closed-loop states flip with every deadband crossing; the log records only
@@ -223,11 +258,11 @@ fn log_class(state: State) -> State {
 }
 
 impl Observation {
-    fn new(out: &Output, scene: &Scene, charger: Charger, overrides: install::State) -> Self {
+    fn new(out: &Output, scene: &Scene, charger: Charger, overrides: install::State, kpm: &status::Kpm) -> Self {
         Self {
             state: out.state, scene: scene.active, proto: charger.proto, path: charger.path,
             charger_label: charger.label, guard: out.guard, overrides,
-            reason: out.reason.clone(),
+            reason: out.reason.clone(), boost: kpm.lease, boost_reason: kpm.reason.clone(),
         }
     }
 
@@ -251,5 +286,60 @@ impl Observation {
         if prior.map(|prev| prev.overrides) != Some(self.overrides) {
             events.add(sys, Level::Info, "overrides_changed", format!("温控覆盖{}", self.overrides.label()));
         }
+        // Only entering and leaving boost; the live status shows the reason.
+        if prior.map_or(self.boost, |prev| prev.boost != self.boost) {
+            if self.boost {
+                events.add(sys, Level::Info, "boost_enter", &self.boost_reason);
+            } else {
+                events.add(sys, Level::Info, "boost_exit", format!("协议提升已停止：{}", self.boost_reason));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::FakeSys;
+    use serde_json::json;
+
+    fn observed(lease: bool, reason: &str) -> Observation {
+        let kpm = status::Kpm {
+            loaded: true, sig_ok: true, hooked: true, enabled: true, lease, values: None, reason: reason.into(),
+        };
+        Observation::new(&Output::default(), &Scene::default(), Charger::default(), install::State::default(), &kpm)
+    }
+
+    #[test]
+    fn logs_only_entering_and_leaving_boost() {
+        let sys = FakeSys::default();
+        let mut events = EventLog::load(&sys);
+        let ticks = [
+            observed(false, "等待充电器类型稳定（3 秒）"), observed(false, "等待充电器类型稳定（2 秒）"),
+            observed(true, "已提升 QC2：输入 1600 mA，充电 3600 mA"), observed(true, "已提升 QC2：输入 1500 mA，充电 3600 mA"),
+            observed(false, "未连接有线充电器"), observed(false, "协议提升未开启"),
+        ];
+        for (i, tick) in ticks.iter().enumerate() {
+            tick.log(&sys, &mut events, i.checked_sub(1).map(|prev| &ticks[prev]));
+        }
+        events.flush(&sys).unwrap();
+        let logged: Vec<_> = status::events(&sys, 100).iter().map(|event| json!(event))
+            .filter(|event| event["code"].as_str().is_some_and(|code| code.starts_with("boost")))
+            .map(|event| format!("{} {}", event["code"].as_str().unwrap(), event["msg"].as_str().unwrap()))
+            .collect();
+        assert_eq!(logged, ["boost_enter 已提升 QC2：输入 1600 mA，充电 3600 mA", "boost_exit 协议提升已停止：未连接有线充电器"]);
+    }
+
+    #[test]
+    fn migrated_config_is_saved_once_as_v3() {
+        let sys = FakeSys::default();
+        let mut events = EventLog::load(&sys);
+        sys.put(config::LEGACY, "mode=auto\npersist=1\n");
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        migrate(&sys, &mut events, &cfg, origin);
+        let (saved, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Current);
+        assert!(saved.boost.enabled && sys.exists(config::LEGACY));
+        assert_eq!(events.seq, 1);
     }
 }

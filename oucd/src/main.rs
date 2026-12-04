@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 mod actuator;
+mod boost;
 mod charger;
 mod config;
 mod controller;
 mod ctl;
 mod daemon;
 mod estimator;
+mod kpm;
 mod scene;
 mod sensors;
 mod status;

@@ -141,11 +141,23 @@ fn taper_active(cfg: &Config, soc: Option<i32>) -> bool {
     cfg.soc_taper.delta_c > 0.0 && soc.is_some_and(|value| value >= cfg.soc_taper.start)
 }
 
+// Balanced lowers every target by this much; aggressive raises it by this
+// much, but keeps the same margin below the hard limit.
+const MODE_OFFSET_C: f64 = 2.0;
+
 pub fn targets(cfg: &Config, scene: SceneId, soc: Option<i32>) -> [f64; 4] {
     let p = cfg.profile(scene);
-    let offset = if cfg.mode == Mode::Balanced { 2.0 } else { 0.0 };
-    let taper = if taper_active(cfg, soc) { cfg.soc_taper.delta_c } else { 0.0 };
-    [p.batt - offset - taper, p.chg - offset, p.conn - offset, p.skin - offset]
+    let smart = [p.batt, p.chg, p.conn, p.skin];
+    let hard = hard_limits(cfg);
+    let mut set: [f64; 4] = std::array::from_fn(|i| match cfg.mode {
+        Mode::Balanced => smart[i] - MODE_OFFSET_C,
+        Mode::Aggressive => (smart[i] + MODE_OFFSET_C).min(hard[i] - MODE_OFFSET_C).max(smart[i]),
+        Mode::Smart | Mode::Stock => smart[i],
+    });
+    if taper_active(cfg, soc) {
+        set[SensorId::Batt as usize] -= cfg.soc_taper.delta_c;
+    }
+    set
 }
 
 pub fn hard_limits(cfg: &Config) -> [f64; 4] {
@@ -562,5 +574,26 @@ mod tests {
         let cfg = Config::default().set(&["mode=balanced"]).unwrap();
         assert_eq!(targets(&cfg, SceneId::ScreenOn, Some(85)), [36.0, 48.0, 43.0, 39.0]);
         assert_eq!(targets(&cfg, SceneId::ScreenOn, Some(84)), [38.0, 48.0, 43.0, 39.0]);
+    }
+
+    #[test]
+    fn aggressive_raises_targets_below_the_hard_margin() {
+        // docs/12 §3.4, in [batt, chg, conn, skin] order.
+        let cfg = Config::default().set(&["mode=aggressive"]).unwrap();
+        for (scene, want) in [
+            (SceneId::ScreenOff, [44.0, 54.0, 48.0, 44.0]),
+            (SceneId::ScreenOn, [42.0, 52.0, 47.0, 43.0]),
+            (SceneId::Game, [40.0, 50.0, 46.0, 42.0]),
+            (SceneId::Cooler, [43.0, 54.0, 48.0, 44.0]),
+        ] {
+            assert_eq!(targets(&cfg, scene, Some(50)), want, "{scene:?}");
+        }
+        assert_eq!(targets(&cfg, SceneId::ScreenOn, Some(85)), [40.0, 52.0, 47.0, 43.0]);
+        assert_eq!(hard_limits(&cfg), hard_limits(&Config::default()));
+        // A low hard limit never pulls the target below the smart value.
+        let low = cfg.set(&["hard.batt=40", "hard.skin=40"]).unwrap();
+        assert_eq!(targets(&low, SceneId::ScreenOff, Some(50)), [42.0, 54.0, 48.0, 44.0]);
+        let tripped = Sample::new(Proto::Pps, 46.0).step(&mut Controller::default(), &cfg);
+        assert_eq!((tripped.state, tripped.guard), (State::Guard, Some(SensorId::Batt)));
     }
 }

@@ -47,3 +47,64 @@ fn allowlist_checks_the_vote_payload() {
     assert!(check_mutation(ENABLE_REAL, &Mutation::Vote("ouc all 1")).is_ok());
     assert!(check_mutation(ENABLE, &Mutation::Vote("ouc all -1")).is_err());
 }
+
+#[test]
+fn allowlist_checks_command_argv() {
+    let good: &[(&str, &[&str])] = &[
+        ("date", &["-u", "+%Y%m%dT%H%M%SZ"]),
+        ("ls", &["-lZ", OVERRIDE_DIR]),
+        ("getprop", &[]),
+        ("getprop", &["init.svc.mi_thermald"]),
+        ("setprop", &["ctl.restart", "mi_thermald"]),
+        (KSUD, &["kpm", "list"]),
+        (KSUD, &["kpm", "load", "/data/adb/modules/ouc/ouc.kpm"]),
+        (KSUD, &["kpm", "control", "ouc", "off"]),
+        (KSUD, &["kpm", "control", "ouc", "status"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 4 500 500 500 500 500"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 7 1800 3300 1400 3300 1800"]),
+    ];
+    for (program, args) in good {
+        assert!(allowed_command(program, args), "{program} {args:?}");
+    }
+    let bad: &[(&str, &[&str])] = &[
+        ("ksud", &["kpm", "list"]),
+        ("/system/bin/sh", &["-c", "id"]),
+        ("date", &["-s", "2020"]),
+        ("ls", &["-lZ", "/data"]),
+        ("getprop", &["init.svc.a/b"]),
+        ("getprop", &["ro.serialno"]),
+        ("setprop", &["ctl.restart", "a;b"]),
+        ("setprop", &["ctl.stop", "mi_thermald"]),
+        ("setprop", &["persist.sys.x", "1"]),
+        (KSUD, &["kpm", "unload", "ouc"]),
+        (KSUD, &["kpm", "info", "ouc"]),
+        (KSUD, &["kpm", "load", "/data/local/tmp/ouc.kpm"]),
+        (KSUD, &["kpm", "control", "ouc", "skips"]),
+        (KSUD, &["kpm", "control", "other", "off"]),
+        (KSUD, &["kpm", "control", "ouc", "off", "extra"]),
+        (KSUD, &["module", "list"]),
+        (KSUD, &["kpm", "control", "ouc", "lease", "8000", "1", "2000", "3600", "1600", "3600", "2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 9000 1 2000 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 0 2000 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 8 2000 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2001 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3601 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 2 2000 3600 1601 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 2 2000 3600 1600 3601 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 4 2000 3600 1600 3600 2001"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 4 499 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 0500 3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 2000 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 2000 "]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000  3600 1600 3600 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 -1"]),
+    ];
+    for (program, args) in bad {
+        assert!(!allowed_command(program, args), "{program} {args:?}");
+    }
+    let sys = FakeSys::default();
+    assert_eq!(sys.command(KSUD, &["kpm", "unload", "ouc"]).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(sys.commands.borrow().is_empty());
+}

@@ -4,9 +4,12 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::sys::{atomic, invalid, optional, Sys};
+use crate::sys::{atomic, decimal, invalid, optional, Sys};
 
 pub const FILE: &str = "/data/adb/ouc/config.json";
+// v0.1 boost settings (key=value). Read once for migration, never written.
+pub const LEGACY: &str = "/data/adb/ouc/config";
+const VERSION: u32 = 3;
 
 const BATT: [f64; 2] = [34.0, 44.0];
 const SKIN: [f64; 2] = [36.0, 46.0];
@@ -20,10 +23,16 @@ const HARD_CHG: [f64; 2] = [45.0, 60.0];
 const TAPER_START: [i32; 2] = [70, 100];
 const TAPER_DELTA: [f64; 2] = [0.0, 5.0];
 const BYPASS_SOC: [i32; 2] = [10, 80];
+// KPM caps (kpm/ouc-control.h); the KPM clamps again.
+const PD_IN: [i32; 2] = [500, 2000];
+const QC2_IN: [i32; 2] = [500, 1600];
+const QC3_IN: [i32; 2] = [500, 2000];
+const CHG_MA: [i32; 2] = [500, 3600];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
+    Aggressive,
     Smart,
     Balanced,
     Stock,
@@ -109,6 +118,21 @@ pub struct Bypass {
     pub soc_min: i32,
 }
 
+// KPM lease values: Buck per-type defaults, raised only for these protocols.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Boost {
+    pub enabled: bool,
+    pub pd: bool,
+    pub qc2: bool,
+    pub qc3: bool,
+    pub pd_in_ma: i32,
+    pub pd_chg_ma: i32,
+    pub qc2_in_ma: i32,
+    pub qc2_chg_ma: i32,
+    pub qc3_in_ma: i32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -120,12 +144,22 @@ pub struct Config {
     pub game_apps: Vec<String>,
     pub cooler: Cooler,
     pub bypass: Bypass,
+    pub boost: Boost,
+}
+
+// Where a loaded config came from. Upgraded and Migrated are not yet on disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    Current,
+    Default,
+    Upgraded,
+    Migrated,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            v: 2,
+            v: VERSION,
             mode: Mode::Smart,
             profiles: Profiles {
                 screen_off: Profile { batt: 42.0, skin: 44.0, conn: 46.0, chg: 52.0, max_ma: 13500 },
@@ -140,6 +174,11 @@ impl Default for Config {
             game_apps: vec!["com.miHoYo.Yuanshen".into(), "com.tencent.tmgp.sgame".into()],
             cooler: Cooler::Auto,
             bypass: Bypass { enabled: false, only_game: true, soc_min: 20 },
+            boost: Boost {
+                enabled: false, pd: true, qc2: true, qc3: true,
+                pd_in_ma: PD_IN[1], pd_chg_ma: CHG_MA[1], qc2_in_ma: QC2_IN[1], qc2_chg_ma: CHG_MA[1],
+                qc3_in_ma: QC3_IN[1],
+            },
         }
     }
 }
@@ -159,12 +198,33 @@ impl Config {
     }
 
     pub fn load(sys: &impl Sys) -> io::Result<Self> {
-        let Some(bytes) = optional(sys.read_bytes(FILE))? else { return Ok(Self::default()) };
-        let patch: Value = serde_json::from_slice(&bytes)
-            .map_err(|err| invalid(format!("无法读取配置：{err}")))?;
+        Self::load_origin(sys).map(|(cfg, _)| cfg)
+    }
+
+    // A v2 file gains the boost defaults. A missing or v2 file also takes the
+    // v0.1 boost settings, once: the daemon saves the result as v3.
+    pub fn load_origin(sys: &impl Sys) -> io::Result<(Self, Origin)> {
+        let file = optional(sys.read_bytes(FILE))?;
         let mut full = json!(Self::default());
-        overlay(&mut full, patch);
-        Self::decode(full)
+        if let Some(bytes) = &file {
+            let patch: Value = serde_json::from_slice(bytes)
+                .map_err(|err| invalid(format!("无法读取配置：{err}")))?;
+            overlay(&mut full, patch);
+        }
+        let mut cfg = Self::decode(full)?;
+        if file.is_some() && cfg.v == VERSION {
+            return Ok((cfg, Origin::Current));
+        }
+        cfg.v = VERSION;
+        let origin = match Legacy::read(sys) {
+            Some(legacy) => {
+                legacy.apply(&mut cfg.boost);
+                Origin::Migrated
+            }
+            None if file.is_some() => Origin::Upgraded,
+            None => Origin::Default,
+        };
+        Ok((cfg, origin))
     }
 
     pub fn save(&self, sys: &impl Sys) -> io::Result<()> {
@@ -193,7 +253,8 @@ impl Config {
                     json!(apps)
                 }
                 Value::String(_) => match (path, raw) {
-                    ("mode", "smart" | "balanced" | "stock") | ("cooler", "on" | "off" | "auto") => json!(raw),
+                    ("mode", "aggressive" | "smart" | "balanced" | "stock")
+                    | ("cooler", "on" | "off" | "auto") => json!(raw),
                     _ => return Err(bad()),
                 },
                 Value::Bool(_) => match raw {
@@ -218,8 +279,8 @@ impl Config {
     fn decode(value: Value) -> io::Result<Self> {
         let mut cfg: Self = serde_json::from_value(value)
             .map_err(|err| invalid(format!("配置格式无效：{err}")))?;
-        if cfg.v != 2 {
-            return Err(invalid("配置版本必须为 2"));
+        if !matches!(cfg.v, 2 | VERSION) {
+            return Err(invalid("配置版本必须为 2 或 3"));
         }
         validate_apps(&cfg.game_apps)?;
         for profile in [
@@ -239,7 +300,82 @@ impl Config {
         cfg.soc_taper.start = cfg.soc_taper.start.clamp(TAPER_START[0], TAPER_START[1]);
         cfg.soc_taper.delta_c = cfg.soc_taper.delta_c.clamp(TAPER_DELTA[0], TAPER_DELTA[1]);
         cfg.bypass.soc_min = cfg.bypass.soc_min.clamp(BYPASS_SOC[0], BYPASS_SOC[1]);
+        let boost = &mut cfg.boost;
+        boost.pd_in_ma = boost.pd_in_ma.clamp(PD_IN[0], PD_IN[1]);
+        boost.pd_chg_ma = boost.pd_chg_ma.clamp(CHG_MA[0], CHG_MA[1]);
+        boost.qc2_in_ma = boost.qc2_in_ma.clamp(QC2_IN[0], QC2_IN[1]);
+        boost.qc2_chg_ma = boost.qc2_chg_ma.clamp(CHG_MA[0], CHG_MA[1]);
+        boost.qc3_in_ma = boost.qc3_in_ma.clamp(QC3_IN[0], QC3_IN[1]);
         Ok(cfg)
+    }
+}
+
+// The v0.1 file, parsed with the v0.1 rules: any bad line made the whole
+// file invalid (boost off), so an invalid file migrates nothing.
+struct Legacy {
+    enabled: bool,
+    pd: bool,
+    qc2: bool,
+    qc3: bool,
+    mid: bool,
+    cap: Option<i32>,
+}
+
+impl Legacy {
+    fn read(sys: &impl Sys) -> Option<Self> {
+        let text = sys.read(LEGACY)?;
+        let mut seen = Vec::new();
+        let (mut auto, mut persist) = (false, false);
+        let mut legacy = Self { enabled: false, pd: true, qc2: true, qc3: true, mid: false, cap: None };
+        for line in text.lines() {
+            let (key, value) = line.split_once('=')?;
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.push(key);
+            let flag = || match value {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            };
+            match key {
+                "mode" => auto = match value {
+                    "auto" => true,
+                    "off" => false,
+                    _ => return None,
+                },
+                "persist" => persist = flag()?,
+                "pd" => legacy.pd = flag()?,
+                "qc2" => legacy.qc2 = flag()?,
+                "qc3" => legacy.qc3 = flag()?,
+                "tier_max" => legacy.mid = match value {
+                    "1" => true,
+                    "2" => false,
+                    _ => return None,
+                },
+                "cap_in_ma" if value == "none" => legacy.cap = None,
+                "cap_in_ma" => legacy.cap = Some(decimal(value).filter(|ma| (500..=2000).contains(ma))? as i32),
+                _ => return None,
+            }
+        }
+        legacy.enabled = auto && persist;
+        Some(legacy)
+    }
+
+    fn apply(&self, boost: &mut Boost) {
+        boost.enabled = self.enabled;
+        boost.pd = self.pd;
+        boost.qc2 = self.qc2;
+        boost.qc3 = self.qc3;
+        if self.mid {
+            (boost.pd_in_ma, boost.pd_chg_ma, boost.qc2_in_ma, boost.qc2_chg_ma, boost.qc3_in_ma) =
+                (1800, 3300, 1400, 3300, 1800);
+        }
+        if let Some(cap) = self.cap {
+            for ma in [&mut boost.pd_in_ma, &mut boost.qc2_in_ma, &mut boost.qc3_in_ma] {
+                *ma = (*ma).min(cap);
+            }
+        }
     }
 }
 
@@ -271,7 +407,11 @@ pub fn limits() -> Value {
         "profiles": {"batt": BATT, "skin": SKIN, "conn": CONN, "chg": CHG, "max_ma": MAX_MA},
         "hard": {"batt": HARD_BATT, "skin": HARD_SKIN, "conn": HARD_CONN, "chg": HARD_CHG},
         "soc_taper": {"start": TAPER_START, "delta_c": TAPER_DELTA},
-        "bypass": {"soc_min": BYPASS_SOC}
+        "bypass": {"soc_min": BYPASS_SOC},
+        "boost": {
+            "pd_in_ma": PD_IN, "pd_chg_ma": CHG_MA, "qc2_in_ma": QC2_IN, "qc2_chg_ma": CHG_MA,
+            "qc3_in_ma": QC3_IN
+        }
     })
 }
 
@@ -305,6 +445,7 @@ mod tests {
         for input in [
             "bad=1", "profiles.game.bogus=5", "profiles.game=1", "v=3",
             "mode=boost", "bypass.enabled=yes", "hard.batt=NaN", "game_apps=com.test,foo/bar",
+            "boost.bogus=1", "boost=1", "boost.enabled=on", "boost.pd_in_ma=1.5e3x",
         ] {
             assert!(cfg.set(&["mode=stock", input]).is_err(), "{input}");
         }
@@ -324,5 +465,77 @@ mod tests {
         assert_eq!(Config::load(&sys).unwrap().profile(SceneId::Game).skin, 39.5);
         sys.put(FILE, br#"{"bypass":{"unknown":true}}"#);
         assert!(Config::load(&sys).is_err());
+        sys.put(FILE, br#"{"boost":{"unknown":true}}"#);
+        assert!(Config::load(&sys).is_err());
+        sys.put(FILE, br#"{"v":4}"#);
+        assert!(Config::load(&sys).is_err());
+    }
+
+    #[test]
+    fn aggressive_mode_and_boost_values_clamp_to_kpm_caps() {
+        let cfg = Config::default().set(&[
+            "mode=aggressive", "boost.enabled=1", "boost.qc2=0", "boost.pd_in_ma=5000",
+            "boost.pd_chg_ma=100", "boost.qc2_in_ma=1800", "boost.qc2_chg_ma=3601", "boost.qc3_in_ma=1900",
+        ]).unwrap();
+        assert_eq!(cfg.mode, Mode::Aggressive);
+        let b = &cfg.boost;
+        assert!(b.enabled && b.pd && !b.qc2 && b.qc3);
+        assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (2000, 500, 1600, 3600, 1900));
+        assert_eq!(json!(cfg)["mode"], "aggressive");
+        let d = Config::default().boost;
+        assert!(!d.enabled && d.pd && d.qc2 && d.qc3);
+        assert_eq!((d.pd_in_ma, d.pd_chg_ma, d.qc2_in_ma, d.qc2_chg_ma, d.qc3_in_ma), (2000, 3600, 1600, 3600, 2000));
+        assert_eq!(limits()["boost"], json!({
+            "pd_in_ma": [500, 2000], "pd_chg_ma": [500, 3600], "qc2_in_ma": [500, 1600],
+            "qc2_chg_ma": [500, 3600], "qc3_in_ma": [500, 2000]
+        }));
+    }
+
+    #[test]
+    fn v2_file_loads_with_boost_defaults_and_saves_as_v3() {
+        let sys = FakeSys::default();
+        sys.put(FILE, br#"{"v":2,"mode":"balanced","cooler":"off"}"#);
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!((origin, cfg.mode, cfg.cooler, cfg.boost.enabled), (Origin::Upgraded, Mode::Balanced, Cooler::Off, false));
+        cfg.save(&sys).unwrap();
+        let saved: Value = serde_json::from_slice(&sys.read_bytes(FILE).unwrap()).unwrap();
+        assert_eq!((saved["v"].as_u64(), saved["boost"]["pd_in_ma"].as_u64()), (Some(3), Some(2000)));
+        assert_eq!(Config::load_origin(&sys).unwrap().1, Origin::Current);
+        assert_eq!(Config::load_origin(&FakeSys::default()).unwrap().1, Origin::Default);
+    }
+
+    #[test]
+    fn migrates_v01_boost_settings_once_and_keeps_the_old_file() {
+        let sys = FakeSys::default();
+        sys.put(LEGACY, "mode=auto\npersist=1\npd=1\nqc2=0\nqc3=1\ntier_max=1\ncap_in_ma=1500\n");
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Migrated);
+        let b = &cfg.boost;
+        assert!(b.enabled && b.pd && !b.qc2 && b.qc3);
+        assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (1500, 3300, 1400, 3300, 1500));
+        cfg.save(&sys).unwrap();
+        assert!(sys.exists(LEGACY));
+        // Saved as v3: the old file no longer applies, even after a reset.
+        sys.put(FILE, br#"{"v":3,"boost":{"enabled":false}}"#);
+        assert_eq!(Config::load_origin(&sys).unwrap().1, Origin::Current);
+        assert!(!Config::load(&sys).unwrap().boost.enabled);
+
+        // A v2 file takes the old boost settings too; full tier keeps the caps.
+        sys.put(FILE, br#"{"v":2}"#);
+        sys.put(LEGACY, "mode=auto\npersist=1\ntier_max=2\ncap_in_ma=none");
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Migrated);
+        assert_eq!((cfg.boost.enabled, cfg.boost.pd_in_ma, cfg.boost.qc2_chg_ma), (true, 2000, 3600));
+        for text in ["mode=auto\npersist=0", "mode=off\npersist=1"] {
+            sys.put(LEGACY, text);
+            assert!(!Config::load(&sys).unwrap().boost.enabled, "{text}");
+        }
+        // Invalid by the v0.1 rules: nothing migrates.
+        for text in ["mode=auto\nmode=auto\npersist=1", "mode=auto\npersist=1\ncap_in_ma=01500",
+            "mode=auto\npersist=1\ncap_in_ma=2001", "mode=auto\npersist=1\nbogus=1", "mode=auto\npersist=1\n\n"] {
+            sys.put(LEGACY, text);
+            let (cfg, origin) = Config::load_origin(&sys).unwrap();
+            assert_eq!((origin, cfg.boost.enabled), (Origin::Upgraded, false), "{text:?}");
+        }
     }
 }

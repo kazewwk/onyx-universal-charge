@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::actuator;
 use crate::charger::ChargerReader;
 use crate::config::{self, Config, Mode};
+use crate::kpm;
 use crate::sensors::{self, SensorReader, IDS};
 use crate::status::{self, EventLog, Level};
 use crate::sys::{atomic, invalid, read_num, Mutation, RealSys, Sys, DATA, DIAG_PREFIX, OVERRIDE_DIR, THERMAL_MSG};
@@ -59,7 +60,7 @@ fn dispatch(sys: &RealSys, args: &[&str]) -> io::Result<Response> {
             restore(sys)?;
             Ok(json!({"ok": true, "config": Config::load(sys)?}).into())
         }
-        ["mode", mode @ ("smart" | "balanced")] => update_config(sys, || Config::load(sys)?.set(&[&format!("mode={mode}")])),
+        ["mode", mode @ ("aggressive" | "smart" | "balanced")] => update_config(sys, || Config::load(sys)?.set(&[&format!("mode={mode}")])),
         ["cooler", cooler @ ("on" | "off" | "auto")] => update_config(sys, || Config::load(sys)?.set(&[&format!("cooler={cooler}")])),
         ["bypass", enabled @ ("on" | "off")] => {
             let field = if *enabled == "on" { "bypass.enabled=1" } else { "bypass.enabled=0" };
@@ -100,17 +101,22 @@ fn update_config(sys: &RealSys, update: impl FnOnce() -> io::Result<Config>) -> 
 
 pub fn restore(sys: &RealSys) -> io::Result<()> {
     let _transaction = sys.operation_lock(true)?;
+    restore_locked(sys)
+}
+
+fn restore_locked(sys: &impl Sys) -> io::Result<()> {
     let mut events = EventLog::load(sys);
     let release = actuator::release(sys).map_err(|err| context("撤销充电投票失败", err));
+    let lease_off = kpm::off(sys).map_err(|err| context("撤销协议提升租约失败", err));
     let removed = install::remove_all(sys, &mut events)
         .map(|_| ()).map_err(|err| context("撤回温控覆盖失败", err));
     let restarted = install::restart(sys).map_err(|err| context("重启温控服务失败", err));
     let mut config = Config::load(sys).unwrap_or_default();
     config.mode = Mode::Stock;
     let saved = config.save(sys).map_err(|err| context("保存原厂模式失败", err));
-    let result = release.and(removed).and(restarted).and(saved);
+    let result = release.and(lease_off).and(removed).and(restarted).and(saved);
     match &result {
-        Ok(()) => events.add(sys, Level::Info, "restored", "已切换原厂模式并撤销 OUC 的温控干预"),
+        Ok(()) => events.add(sys, Level::Info, "restored", "已切换原厂模式并撤销 OUC 的温控干预和协议提升"),
         Err(err) => events.add(sys, Level::Error, "restore_error", format!("恢复原厂温控失败，{err}")),
     }
     let logged = events.flush(sys);
@@ -145,10 +151,13 @@ fn diag(sys: &impl Sys) -> io::Result<String> {
     let props = sys.command("getprop", &[]).map(|props| {
         props.lines().filter(|line| line.to_ascii_lowercase().contains("thermal")).collect::<Vec<_>>().join("\n")
     }).unwrap_or_else(|err| format!("读取温控属性失败，{err}"));
+    // The boost state as published is in [状态] (kpm); this is the kernel's view now.
+    let kernel = kpm::describe(sys);
 
     let mut report = String::new();
     let _ = writeln!(report, "OUC {}  {}\n", crate::VERSION, stamp.trim());
     let _ = writeln!(report, "[状态]\n{current:#}\n\n[配置]\n{config:#}\n\n[实时传感器]\n{live:#}\n");
+    let _ = writeln!(report, "[协议提升 KPM]\n{kernel:#}\n");
     let _ = writeln!(report, "[覆盖登记]\n{overrides}\n[最近 100 条事件]");
     for event in status::events(sys, 100) {
         let _ = writeln!(report, "{}", json!(event));
@@ -183,5 +192,36 @@ pub fn thermal(sys: &impl Sys, args: &[&str]) -> io::Result<()> {
             io::stdout().lock().write_all(result.text.as_bytes())
         }
         _ => Err(invalid("用法：thermal decrypt <输入> [输出] 或 thermal patch --dry-run <原厂配置>")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::{FakeSys, KSUD};
+
+    #[test]
+    fn restore_turns_the_lease_off_and_selects_stock() {
+        let sys = FakeSys::default();
+        sys.reply(&format!("{KSUD} kpm list"), Some("ouc\n"));
+        sys.put(config::FILE, br#"{"v":3,"mode":"aggressive","boost":{"enabled":true}}"#);
+        restore_locked(&sys).unwrap();
+        let off = format!("{KSUD} kpm control ouc off");
+        assert!(sys.commands.borrow().contains(&off), "{:?}", sys.commands.borrow());
+        let cfg = Config::load(&sys).unwrap();
+        assert_eq!((cfg.mode, cfg.boost.enabled), (Mode::Stock, true));
+    }
+
+    #[test]
+    fn diag_reports_the_kernel_boost_state() {
+        let sys = FakeSys::default();
+        sys.reply("date -u +%Y%m%dT%H%M%SZ", Some("20261204T000000Z\n"));
+        sys.reply(&format!("{KSUD} kpm list"), Some("ouc\n"));
+        sys.reply(&format!("{KSUD} kpm control ouc status"), Some("1287"));
+        let path = diag(&sys).unwrap();
+        assert_eq!(path, format!("{DIAG_PREFIX}20261204T000000Z.txt"));
+        let report = sys.read(&path).unwrap();
+        assert!(report.contains("[协议提升 KPM]") && report.contains("\"applied\": 5"), "{report}");
+        assert!(report.contains("\"boost\""));
     }
 }

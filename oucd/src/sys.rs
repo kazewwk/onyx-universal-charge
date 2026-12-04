@@ -18,7 +18,15 @@ pub const ENABLE: &str = "/sys/class/xm_power/charger/charge_interface/charge_en
 pub const ICHG_REAL: &str = "/sys/devices/platform/soc/soc:mca_charge_interface/ichg_limit";
 pub const ENABLE_REAL: &str = "/sys/devices/platform/soc/soc:mca_charge_interface/charge_enable";
 pub const DIAG_PREFIX: &str = "/sdcard/Download/ouc-diag-";
+pub const KSUD: &str = "/data/adb/ksud";
+pub const KPM_FILE: &str = "/data/adb/modules/ouc/ouc.kpm";
 const OP_LOCK: &str = "/data/adb/ouc/operation.lock";
+// The KPM SDK keeps one ctl0 argument buffer per module, so every ksud call
+// (the shell helpers' too) is serialized on this lock.
+const KPM_LOCK: &str = "/data/adb/ouc/kpm.lock";
+// KPM caps (kpm/ouc-control.h): mask, then pd_in pd_chg qc2_in qc2_chg qc3_in.
+const LEASE_CAPS: [u32; 6] = [7, 2000, 3600, 1600, 3600, 2000];
+const LEASE_MIN_MA: u32 = 500;
 
 pub enum Attributes<'a> {
     Private,
@@ -81,6 +89,10 @@ fn denied() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "路径或写入内容不在 OUC 允许列表内")
 }
 
+fn command_denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "命令不在 OUC 允许列表内")
+}
+
 fn sysfs_target(path: &str) -> Option<&'static str> {
     match path {
         ICHG | ICHG_REAL => Some(ICHG_REAL),
@@ -89,7 +101,7 @@ fn sysfs_target(path: &str) -> Option<&'static str> {
     }
 }
 
-fn decimal(value: &str) -> Option<u32> {
+pub fn decimal(value: &str) -> Option<u32> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
@@ -108,6 +120,32 @@ fn allowed_vote(target: &str, vote: &str) -> bool {
             .split_once('#')
             .is_some_and(|(a, b)| a == b && matches!(decimal(a), Some(2000..=13500 | 22000))),
         (ENABLE_REAL, Some("ouc"), Some("all"), Some("0" | "1"), None) => true,
+        _ => false,
+    }
+}
+
+fn service_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+// "lease 8000 <mask> <pd_in> <pd_chg> <qc2_in> <qc2_chg> <qc3_in>" as one argv word.
+fn allowed_lease(command: &str) -> bool {
+    let Some(rest) = command.strip_prefix("lease 8000 ") else { return false };
+    let words: Vec<_> = rest.split(' ').collect();
+    words.len() == LEASE_CAPS.len() && words.iter().zip(LEASE_CAPS).enumerate().all(|(i, (word, cap))| {
+        let min = if i == 0 { 1 } else { LEASE_MIN_MA };
+        decimal(word).is_some_and(|value| (min..=cap).contains(&value))
+    })
+}
+
+fn allowed_command(program: &str, args: &[&str]) -> bool {
+    match (program, args) {
+        ("date", ["-u", "+%Y%m%dT%H%M%SZ"]) | ("ls", ["-lZ", OVERRIDE_DIR]) | ("getprop", []) => true,
+        ("getprop", [property]) => property.strip_prefix("init.svc.").is_some_and(service_name),
+        ("setprop", ["ctl.restart", name]) => service_name(name),
+        (KSUD, ["kpm", "list"]) | (KSUD, ["kpm", "load", KPM_FILE]) => true,
+        (KSUD, ["kpm", "control", "ouc", "off" | "status"]) => true,
+        (KSUD, ["kpm", "control", "ouc", lease]) => allowed_lease(lease),
         _ => false,
     }
 }
@@ -209,6 +247,10 @@ impl Sys for RealSys {
     }
 
     fn command(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        if !allowed_command(program, args) {
+            return Err(command_denied());
+        }
+        let _serial = if program == KSUD { Some(self.lock(KPM_LOCK, true)?) } else { None };
         let output = Command::new(program).args(args).output()?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -351,12 +393,18 @@ pub struct FakeSys {
     pub time: std::cell::Cell<u64>,
     pub votes: std::cell::RefCell<Vec<(String, String)>>,
     pub commands: std::cell::RefCell<Vec<String>>,
+    // Scripted output by full command line; None makes the command fail.
+    replies: std::cell::RefCell<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 #[cfg(test)]
 impl FakeSys {
     pub fn put(&self, path: &str, contents: impl AsRef<[u8]>) {
         self.files.borrow_mut().insert(path.to_owned(), (contents.as_ref().to_vec(), self.time.get()));
+    }
+
+    pub fn reply(&self, command: &str, output: Option<&str>) {
+        self.replies.borrow_mut().insert(command.to_owned(), output.map(str::to_owned));
     }
 }
 
@@ -395,7 +443,14 @@ impl Sys for FakeSys {
     }
 
     fn command(&self, program: &str, args: &[&str]) -> io::Result<String> {
-        self.commands.borrow_mut().push(format!("{program} {}", args.join(" ")));
+        if !allowed_command(program, args) {
+            return Err(command_denied());
+        }
+        let line = format!("{program} {}", args.join(" "));
+        self.commands.borrow_mut().push(line.clone());
+        if let Some(reply) = self.replies.borrow().get(&line) {
+            return reply.clone().ok_or_else(|| io::Error::other(format!("{program}：失败")));
+        }
         // Services count as running, as on a booted phone.
         let service = program == "getprop" && args.first().is_some_and(|arg| arg.starts_with("init.svc."));
         Ok(if service { "running\n".to_owned() } else { String::new() })

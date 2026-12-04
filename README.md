@@ -63,7 +63,7 @@ OUC 不写任何分区。兜底曲线只放在 `/data/vendor/thermal/config/`，
 | v0.1 | 第三方快充 Buck 提升（KPM） | 已交付：[06_delivery.md](docs/06_delivery.md) |
 | v0.2 设计 | 瓶颈分析、分层架构、控制律、接口契约 | 完成：[10_thermal_design.md](docs/10_thermal_design.md) |
 | v0.2 实现 | Rust 守护进程 `oucd`、配置补丁器、模块脚本、WebUI、CI | CI 通过（37 项 Rust 测试、62 项场景），已上手机（快充实充待测）：[11_v02_build.md](docs/11_v02_build.md) |
-| v0.2 手机验证 | 采集、安装、回滚、各协议充电观察 | 待手机连接，检查脚本 `tools/verify/v02_check.sh` |
+| v0.2 手机验证 | 采集、安装、回滚、各协议充电观察 | 安装、校验、回滚已在真机通过；各协议快充实充待测（`tools/verify/v02_check.sh 300`）：[11_v02_build.md §5](docs/11_v02_build.md) |
 
 ## 目录
 

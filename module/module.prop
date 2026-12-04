@@ -1,6 +1,6 @@
 id=ouc
 name=OUC 第三方协议充电优化
-version=v0.1.2
-versionCode=102
+version=v0.1.3
+versionCode=103
 author=OUC contributors
 description=按温度分档（可选最高档位）提高第三方 PD 固定档、QC3、QC2 的 Buck 默认电流（只在原厂上限内），升温自动降档；温控与保护不动，小米快充 / PPS 不介入。

@@ -138,6 +138,43 @@ ouc_log() {
     fi
 }
 
+# A daemon started from the manager's WebUI inherits the manager app's cgroup
+# (uid_*/pid_*), process group and oom_score_adj. Clearing the app from
+# recents makes ActivityManager kill that cgroup and process group, and the
+# cached-app freezer freezes it. The daemon scripts re-exec through setsid
+# (new process group) and call this to move into the root cgroups and reset
+# the OOM score, so only an explicit stop ends them.
+ouc_detach() {
+    local procs
+    for procs in "$OUC_SYS/fs/cgroup/cgroup.procs" "${OUC_ACCT:-/acct}/cgroup.procs"; do
+        [ -f "$procs" ] || continue
+        echo "$$" > "$procs" 2>/dev/null || :  # ouc-allow: cgroup-detach
+    done
+    echo 0 > "$OUC_PROC/$$/oom_score_adj" 2>/dev/null || :  # ouc-allow: cgroup-detach
+    return 0
+}
+
+# Automatic mode was turned on during this boot (by service.sh or the WebUI).
+# The watchdog only restarts the daemon inside such a session, so "persist
+# off" still means stock after a reboot.
+ouc_boot_id() {
+    local id
+    IFS= read -r id 2>/dev/null < "$OUC_PROC/sys/kernel/random/boot_id" || return 1
+    [ -n "$id" ] && printf '%s\n' "$id"
+}
+ouc_session_mark() {
+    ouc_boot_id > "$OUC_DIR/session" 2>/dev/null || rm -f "$OUC_DIR/session"
+}
+ouc_session_clear() {
+    rm -f "$OUC_DIR/session"
+}
+ouc_session_active() {
+    local id saved
+    id=$(ouc_boot_id) || return 1
+    IFS= read -r saved 2>/dev/null < "$OUC_DIR/session" || return 1
+    [ "$saved" = "$id" ]
+}
+
 ouc_collect() {
     ouc_uptime "$OUC_PROC/uptime"
     ouc_sample "$OUC_SYS" "$conn_path" "$OUC_MCA_DEVICES" "$conn2_path"

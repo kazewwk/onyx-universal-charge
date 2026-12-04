@@ -5,8 +5,15 @@
 # expires (OUC_LEASE_S) at the next MCA monitor cycle.
 
 [ "$#" -eq 0 ] || exit 2
+# New session and process group, so cleaning the app that started us (the
+# manager's WebUI) cannot take the daemon down with it. See ouc_detach.
+if [ "${OUC_DETACHED:-0}" != 1 ] && command -v setsid >/dev/null 2>&1; then
+    export OUC_DETACHED=1
+    exec setsid /system/bin/sh "$0"
+fi
 OUC_MODULE=${0%/*}/..
 . "$OUC_MODULE/bin/ouc-common.sh"
+ouc_detach
 
 umask 077
 mkdir -p "$OUC_DIR" || exit 1

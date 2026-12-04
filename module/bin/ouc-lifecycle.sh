@@ -28,6 +28,7 @@ ouc_unload() {
 
 ouc_disable() {
     local config_saved=0
+    ouc_session_clear
     mode=off
     ouc_save_config && config_saved=1
 
@@ -45,6 +46,7 @@ ouc_enable() {
         return 1
     fi
     if [ "$mode" = auto ] && ouc_daemon_running && ouc_kpm info ouc >/dev/null 2>&1; then
+        ouc_session_mark
         return 0
     fi
 
@@ -64,13 +66,16 @@ ouc_enable() {
         ouc_unload
         return 1
     fi
+    # The daemon re-execs through setsid, which may fork, so wait for its pid
+    # file instead of tracking $!. ouc_stop_daemon above guarantees that any
+    # daemon now running is the one just started.
     nohup /system/bin/sh "$OUC_MODULE/bin/ouc-daemon.sh" 8>&- </dev/null >/dev/null 2>&1 &
     child=$!
-    while [ "$tries" -lt 8 ]; do
-        if ouc_daemon_running && [ "$daemon_pid" = "$child" ]; then
+    while [ "$tries" -lt 12 ]; do
+        if ouc_daemon_running; then
+            ouc_session_mark
             return 0
         fi
-        kill -0 "$child" 2>/dev/null || break
         sleep 0.25
         tries=$((tries + 1))
     done

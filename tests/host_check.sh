@@ -18,8 +18,17 @@ if [[ ${1:-} = static ]]; then
         printf 'dash -n OK  module/*.sh module/bin/*.sh\n'
     fi
     # The module must never write sysfs/procfs, set props or touch partitions.
-    pattern='setprop|resetprop|> */sys|> */proc|>> */sys|tee +/sys|thermal.*>|dd |fastboot|insmod|rmmod|/dev/block'
-    if grep -nE "$pattern" module/*.sh module/bin/*.sh; then
+    # One reviewed exception, tagged "ouc-allow: cgroup-detach": ouc_detach
+    # moves the daemon out of the app cgroup and resets its OOM score (process
+    # management, not charging). Exactly two tagged lines, in ouc-common.sh.
+    pattern='setprop|resetprop|> */sys|> */proc|>> */sys|tee +/sys|thermal.*>|dd |fastboot|insmod|rmmod|/dev/block|> *"?\$\{?OUC_(SYS|PROC|ACCT)'
+    tag='ouc-allow: cgroup-detach'
+    if [ "$(cat module/*.sh module/bin/*.sh | grep -c "$tag")" != 2 ] ||
+        [ "$(grep -c "$tag" module/bin/ouc-common.sh)" != 2 ]; then
+        printf 'FAIL the cgroup-detach exception must be exactly 2 lines in ouc-common.sh\n' >&2
+        exit 1
+    fi
+    if grep -nE "$pattern" module/*.sh module/bin/*.sh | grep -v "$tag"; then
         printf 'FAIL forbidden pattern\n' >&2
         exit 1
     fi
@@ -244,4 +253,26 @@ ouc_disable
 ouc_load_config
 [ "$mode" = off ]
 printf 'OK disable: off -> stop -> unload, mode=off\n'
+
+# --- leave the app cgroup, reset OOM score, boot-session marker (fake trees)
+OUC_ACCT=$test_dir/acct
+write "$OUC_SYS/fs/cgroup/cgroup.procs" ''
+write "$OUC_ACCT/cgroup.procs" ''
+write "$OUC_PROC/$$/oom_score_adj" 905
+ouc_detach
+[ "$(cat "$OUC_SYS/fs/cgroup/cgroup.procs")" = "$$" ]
+[ "$(cat "$OUC_ACCT/cgroup.procs")" = "$$" ]
+[ "$(cat "$OUC_PROC/$$/oom_score_adj")" = 0 ]
+write "$OUC_PROC/sys/kernel/random/boot_id" aaaa-1111
+ouc_session_clear
+if ouc_session_active; then exit 1; fi
+ouc_session_mark
+ouc_session_active
+write "$OUC_PROC/sys/kernel/random/boot_id" bbbb-2222
+if ouc_session_active; then exit 1; fi
+ouc_session_mark
+ouc_session_active
+ouc_disable
+if ouc_session_active; then exit 1; fi
+printf 'OK 脱离 App cgroup、OOM 复位、开机会话标记（换开机即失效，disable 清除）\n'
 printf '\n%d scenario checks passed\n' "$pass"

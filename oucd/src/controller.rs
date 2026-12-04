@@ -12,6 +12,14 @@ const DEADBAND: f64 = 0.3;
 const RISE_MA_PER_S: f64 = 300.0 / 5.0;
 const DECREASE_DWELL_S: f64 = 10.0;
 const GUARD_HYSTERESIS_C: f64 = 3.0;
+// Every sensor predicted at least this far below its target: nothing to
+// regulate. The prediction already includes the 60 s slope.
+const FREE_HEADROOM_C: f64 = 3.0;
+// Over target with the vote far above what flows: cut from the flow instead.
+const TRACK_MARGIN_MA: f64 = 500.0;
+// Peak-hold of the measured battery current, so a momentary dip (charge pump
+// restart) is not mistaken for the real flow.
+const FLOW_DECAY_MA_PER_S: f64 = 100.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +133,7 @@ pub struct Controller {
     current: Option<f64>,
     previous_error: Option<f64>,
     last_decrease: Option<f64>,
+    flow: Option<f64>,
     guard: Option<SensorId>,
 }
 
@@ -172,6 +181,7 @@ impl Controller {
             self.clear_current();
             self.path = path;
         }
+        self.update_flow(input.battery.ibat_ma, dt);
         let max_ma = cfg.profile(input.scene).max_ma as u32;
         let range = match path {
             Path::Cp => Some((2000, max_ma.clamp(2000, 13500), 5000)),
@@ -223,9 +233,10 @@ impl Controller {
         };
         let min = f64::from(min);
         let max = f64::from(max);
+        let free = errors.iter().all(|e| e.is_some_and(|e| e >= FREE_HEADROOM_C));
         let ma = if let Some(last) = self.current {
-            self.pi(last, error, dt, min, max)
-        } else if errors.iter().all(|e| e.is_some_and(|e| e >= 3.0)) {
+            self.pi(last, error, free, dt, min, max)
+        } else if free {
             max
         } else {
             (input.battery.ibat_ma.unwrap_or(0) as f64).clamp(min, max)
@@ -235,7 +246,7 @@ impl Controller {
         out.vote_current(path, ma);
         out.state = if ma.round() >= max {
             State::Full
-        } else if error.abs() < DEADBAND {
+        } else if !free && error.abs() < DEADBAND {
             State::Holding
         } else {
             State::Regulating
@@ -255,16 +266,27 @@ impl Controller {
             match out.state {
                 State::Holding => "保持电流",
                 State::Full => "已到场景电流上限",
+                _ if free => "温度余量充足，电流回升中",
                 _ => "按预测温度调节电流",
             },
         );
         out
     }
 
-    fn pi(&self, previous: f64, error: f64, dt: f64, min: f64, max: f64) -> f64 {
-        let current = previous.clamp(min, max);
+    fn pi(&self, previous: f64, error: f64, free: bool, dt: f64, min: f64, max: f64) -> f64 {
+        let mut current = previous.clamp(min, max);
+        if free {
+            // Far below every target: small temperature movements must not
+            // cut the vote; recover towards the scene maximum.
+            return (current + self.rise(dt)).min(max);
+        }
         if error.abs() < DEADBAND {
             return current;
+        }
+        if error < 0.0 {
+            if let Some(flow) = self.flow {
+                current = current.min((flow + TRACK_MARGIN_MA).max(min));
+            }
         }
         let proportional = KP * (error - self.previous_error.unwrap_or(error));
         let integral = if (current >= max && error > 0.0) || (current <= min && error < 0.0) {
@@ -273,14 +295,25 @@ impl Controller {
             KI * error * dt
         };
         let delta = proportional + integral;
-        let delta = if delta <= 0.0 {
-            delta
-        } else if self.last_decrease.is_some_and(|at| self.clock - at < DECREASE_DWELL_S) {
+        let delta = if delta <= 0.0 { delta } else { delta.min(self.rise(dt)) };
+        (current + delta).clamp(min, max)
+    }
+
+    fn rise(&self, dt: f64) -> f64 {
+        if self.last_decrease.is_some_and(|at| self.clock - at < DECREASE_DWELL_S) {
             0.0
         } else {
-            delta.min(RISE_MA_PER_S * dt)
+            RISE_MA_PER_S * dt
+        }
+    }
+
+    fn update_flow(&mut self, measured: Option<i64>, dt: f64) {
+        let held = self.flow.map(|flow| flow - FLOW_DECAY_MA_PER_S * dt).filter(|flow| *flow > 0.0);
+        let measured = measured.filter(|ma| *ma > 0).map(|ma| ma as f64);
+        self.flow = match (measured, held) {
+            (Some(now), Some(held)) => Some(now.max(held)),
+            (now, held) => now.or(held),
         };
-        (current + delta).clamp(min, max)
     }
 
     fn record_current(&mut self, ma: f64, error: Option<f64>) {
@@ -303,6 +336,7 @@ impl Controller {
         self.current = None;
         self.previous_error = None;
         self.last_decrease = None;
+        self.flow = None;
     }
 
     fn update_guard(&mut self, readings: &Readings, hard: &[f64; 4]) {
@@ -377,9 +411,43 @@ mod tests {
         assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(13500));
         sample.readings[0] = Some(44.0);
         let hot = sample.step(&mut c, &cfg);
-        assert_eq!(hot.target_ma, Some(10240));
+        // Cut from the measured 5500 mA (+500), not from the 13500 mA vote.
+        assert_eq!(hot.target_ma, Some(2740));
         assert_eq!(hot.limiter, Limiter::Batt);
         assert_eq!(Sample::new(Proto::Pps, 40.2).step(&mut Controller::default(), &cfg).target_ma, Some(5500));
+    }
+
+    #[test]
+    fn far_below_every_target_small_rises_keep_full() {
+        // Device run 2026-12-04 (QC3 B): 3-13 ℃ headroom, yet the vote dithered
+        // 13470-13500 and the WebUI showed thermal regulation.
+        let cfg = Config::default();
+        let mut c = Controller::default();
+        let mut sample = Sample::new(Proto::Pps, 30.0);
+        sample.battery.ibat_ma = Some(2600);
+        for step in 0..70 {
+            sample.readings[0] = Some(30.0 + f64::from(step) * 0.1);
+            let out = sample.step(&mut c, &cfg);
+            assert_eq!((out.state, out.limiter, out.target_ma), (State::Full, Limiter::Max, Some(13500)), "step {step}");
+        }
+    }
+
+    #[test]
+    fn over_target_cuts_from_the_held_flow() {
+        let cfg = Config::default();
+        let mut c = Controller::default();
+        let mut sample = Sample::new(Proto::Pps, 30.0);
+        sample.battery.ibat_ma = Some(5000);
+        assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(13500));
+        sample.readings[0] = Some(37.5);
+        let below = sample.step(&mut c, &cfg).target_ma.unwrap();
+        assert!(below > 11000, "below target the flow does not pull the vote down: {below}");
+        sample.readings[0] = Some(40.5);
+        sample.battery.ibat_ma = Some(0); // momentary dip, e.g. charge pump restart
+        let cut = sample.step(&mut c, &cfg);
+        let ma = cut.target_ma.unwrap();
+        assert!((4000..=4400).contains(&ma), "cut from the held 4900 mA flow: {ma}");
+        assert_eq!((cut.state, cut.limiter), (State::Regulating, Limiter::Batt));
     }
 
     #[test]

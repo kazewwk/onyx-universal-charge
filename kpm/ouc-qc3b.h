@@ -31,6 +31,18 @@
  *    rounds in a row while above base walk back to base. When only the layout
  *    witnesses fail (DT signature and QC3 B type still hold, same info), a
  *    raise of ours still walks back to base.
+ *  - Re-anchor, at most once per session: stock sets cur_adp_volt to
+ *    2 VBAT + delta_volt when it opens the path (Q:1699) and its relative QC3
+ *    pulses never update it, so the record can sit well above the real VBUS
+ *    and hold every up step (reasons 13, 14). Leased and regulating, at the
+ *    session base with no step of ours yet, no check pending and good
+ *    readings: when VBUS <= cur - 300 in two consecutive rounds that give the
+ *    same anchor ouc_qc3b_grid(VBUS, cur, 5000) (the 200 mV grid through cur,
+ *    nearest VBUS, ties down, never above cur nor below 5000), cur_adp_volt,
+ *    expect and the base become the anchor that round (reason 20, no step;
+ *    the next up step waits as after a step). Down only: a VBUS above the
+ *    record stays reason 13. A session reset (stale, type change, someone
+ *    else moving cur_adp_volt) allows it again.
  */
 
 #include "ouc-control.h"
@@ -82,8 +94,11 @@ struct ouc_qc3b_session {
     int step_to_mv;
     int vbus_at_step_mv;             /* readings of the round that stepped */
     int ibus_at_step_ma;
+    int anchor_mv;                   /* re-anchor candidate of round anchor_round, 0: none */
+    int anchored;                    /* re-anchored in this session */
     unsigned int round;              /* hook rounds, wraps */
     unsigned int step_round;         /* round of the last step */
+    unsigned int anchor_round;
     unsigned long long last_step_ns; /* 0: no step in this session */
     unsigned long long last_call_ns; /* 0: never called */
     unsigned long long readings_ns;  /* last successful readings */
@@ -158,7 +173,10 @@ static inline void ouc_qc3b_reset(struct ouc_qc3b_session *s)
     s->step_to_mv = 0;
     s->vbus_at_step_mv = 0;
     s->ibus_at_step_ma = 0;
+    s->anchor_mv = 0;
+    s->anchored = 0;
     s->step_round = 0;
+    s->anchor_round = 0;
     s->last_step_ns = 0;
 }
 
@@ -256,6 +274,7 @@ static inline void ouc_qc3b_gate(struct ouc_qc3b_session *s, const struct ouc_qc
     s->expect_mv = o->cur_mv;
     if (o->cur_mv != o->before_mv) {
         s->verify = 0; /* the record is stock's now, not our step's */
+        s->anchor_mv = 0;
         p->reason = OUC_QC3B_R_STOCK_STEPPED;
         return;
     }
@@ -369,6 +388,31 @@ static inline int ouc_qc3b_verify(struct ouc_qc3b_session *s, int cur_mv, const 
 }
 
 /*
+ * Re-anchor (header comment): returns the anchor to record this round, else
+ * 0. A qualifying round without a matching candidate from the round right
+ * before becomes the candidate; any other round clears it. Runs after the
+ * gate passed (QC3 B, witnesses, regulating, stock did not step this round).
+ */
+static inline int ouc_qc3b_reanchor(struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
+                                    const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r, int good)
+{
+    int cur = o->cur_mv;
+    int prev = s->anchor_mv;
+    int anchor;
+
+    s->anchor_mv = 0;
+    if (!l->active || !good || s->read_fails || s->verify || s->anchored || s->last_step_ns ||
+        !s->base_mv || cur != s->base_mv || r->vbus_mv > cur - OUC_QC3B_VBUS_MATCH_MV)
+        return 0;
+    anchor = ouc_qc3b_grid(r->vbus_mv, cur, OUC_QC3B_ADP_MIN_MV);
+    if (prev && prev == anchor && s->anchor_round + 1 == s->round)
+        return anchor;
+    s->anchor_mv = anchor;
+    s->anchor_round = s->round;
+    return 0;
+}
+
+/*
  * Up-step room, leased and nothing over a limit: 0 when every limit has room
  * for one more step, else the first one that has none (OUC_QC3B_R_HOLD_*).
  * The order only picks the reason; any failing term holds.
@@ -423,6 +467,15 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
         if (record != cur) {
             p->record_mv = record; /* no step on top of a corrected record */
             p->reason = OUC_QC3B_R_VBUS_MISMATCH;
+            return;
+        }
+    }
+    {
+        int anchor = ouc_qc3b_reanchor(s, o, l, r, good);
+
+        if (anchor) {
+            p->record_mv = anchor; /* ouc_qc3b_finish() moves the base; no step this round */
+            p->reason = OUC_QC3B_R_RE_ANCHORED;
             return;
         }
     }
@@ -517,8 +570,17 @@ static inline void ouc_qc3b_finish(struct ouc_qc3b_session *s, const struct ouc_
         s->ibus_ma = r->ibus_ma;
         s->readings_ns = now;
     }
-    if (p->record_mv)
+    if (p->record_mv) {
         s->expect_mv = p->record_mv;
+        if (p->reason == OUC_QC3B_R_RE_ANCHORED) {
+            s->base_mv = p->record_mv;
+            s->anchored = 1;
+            s->last_step_ns = now; /* the next up step waits as after a step */
+            s->step_round = s->round;
+        }
+    } else if (p->reason == OUC_QC3B_R_RE_ANCHORED) {
+        p->reason = OUC_QC3B_R_READ_FAILED; /* the kernel could not write the record */
+    }
     if (p->target_mv) {
         s->last_step_ns = now;
         s->step_round = s->round;
@@ -548,8 +610,9 @@ static inline int ouc_qc3b_active(const struct ouc_qc3b_session *s, unsigned lon
 
 /*
  * dmesg diagnostic line (kpm/ouc.c qc3b_log_round): printed from the hook
- * when the reason changes (at most once per 2 s), and every 30 s while leased
- * or above base; only while QC3 B is observed with the witnesses passing.
+ * when the reason changes (at most once per 2 s; a re-anchor always), and
+ * every 30 s while leased or above base; only while QC3 B is observed with the
+ * witnesses passing.
  */
 enum {
     OUC_QC3B_LOG_CHANGE_MS = 2000,
@@ -582,8 +645,8 @@ static inline int ouc_qc3b_log_due(struct ouc_qc3b_log *g, const struct ouc_qc3b
 
     if (!o->witness_ok)
         return 0;
-    if (reason != g->reason)
-        due = ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_CHANGE_MS);
+    if (reason != g->reason) /* a re-anchor (once per session) always prints */
+        due = reason == OUC_QC3B_R_RE_ANCHORED || ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_CHANGE_MS);
     else
         due = busy && ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_HEARTBEAT_MS);
     if (due) {

@@ -115,6 +115,7 @@ enum {
     OUC_QC3B_R_HOLD_IBAT = 17,     /* IBAT + 2 gain >= IBAT cap (DT, div2_single vote, temp_max_cur) */
     OUC_QC3B_R_HOLD_VBAT = 18,     /* VBAT >= fv - delta_fv - 80 */
     OUC_QC3B_R_HOLD_NO_FOLLOW = 19, /* two steps in a row VBUS did not follow */
+    OUC_QC3B_R_RE_ANCHORED = 20,   /* stale high cur_adp_volt re-anchored to the measured VBUS, no step */
     OUC_QC3B_R_MASK = 0x3f,
 };
 

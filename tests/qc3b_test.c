@@ -1011,6 +1011,161 @@ static void test_diag_log(void)
     EXPECT(d.vmax_mv == 9500, "diag vmax without a lease: 9500");
 }
 
+/* Stale stock record (2 VBAT + delta_volt at open path) well above the measured VBUS. */
+static void sim_stale(struct sim *m, int cur_mv, int vbus_mv)
+{
+    sim_init(m, cur_mv);
+    m->r.vbus_mv = vbus_mv;
+    m->r.ibus_ma = 300;
+    m->r.ibat_ma = 400;
+    m->r.vbat_mv = 4262;
+}
+
+static void test_reanchor(void)
+{
+    struct sim m;
+    struct ouc_qc3b_log g;
+    struct ouc_qc3b_observed o;
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && m.s.anchor_mv == 8600 &&
+               !m.record_writes,
+           "stale record 9000, VBUS 8550: the first round only notes anchor 8600 (reason 14)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8600 && m.s.base_mv == 8600 &&
+               m.s.expect_mv == 8600 && m.record_writes == 1 && !m.set_volt_calls && !ouc_qc3b_active(&m.s, m.now),
+           "second round: cur_adp_volt and base re-anchored to 8600 (reason 20), no step");
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(0, 8550, 300, OUC_QC3B_R_RE_ANCHORED),
+           "qc3b-info shows reason 20, delta 0");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && !m.set_volt_calls,
+           "next round: VBUS within 300 mV of the record, up waits a round");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && !m.set_volt_calls, "1.4 s after the re-anchor: up waits for 2 s");
+    sim_after(&m, 600);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 1 && m.s.base_mv == 8600,
+           "2 s after the re-anchor: up step to 8800");
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    sim_after(&m, 700);
+    m.r.vbus_mv = 8200;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8600 && m.record_writes == 1,
+           "at most once per session: VBUS far under the new record stays reason 13");
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    m.r.vbus_mv = 8800;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && !m.record_writes,
+           "one round only: no anchor");
+    m.r.vbus_mv = 8550;
+    sim_after(&m, 700);
+    EXPECT(!m.record_writes, "the count starts over: one round is not enough");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8600, "two in a row again: anchored");
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    m.readings_ok = 0;
+    sim_after(&m, 700);
+    m.readings_ok = 1;
+    sim_after(&m, 700);
+    EXPECT(!m.record_writes && m.v.cur_adp_volt == 9000, "a failed reading between the rounds: no anchor");
+
+    sim_stale(&m, 9000, 8450);
+    m.r.vbus_mv = 8550;
+    sim_round(&m);
+    m.r.vbus_mv = 8450;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.record_writes && m.s.anchor_mv == 8400,
+           "anchors differ (8600, then 8400): no anchor");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8400, "8400 twice: anchored to 8400");
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    m.stock_delta_mv = -200;
+    m.r.vbus_mv = 8350;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_STOCK_STEPPED && !m.record_writes && m.s.anchor_mv == 0,
+           "stock steps between the rounds: candidate dropped");
+    m.stock_delta_mv = 0;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && !m.record_writes && m.v.cur_adp_volt == 8800,
+           "... and no anchor while the record is stock's step (cur != base)");
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    m.now += MS(700);
+    ouc_qc3b_observe(&m.v, 9000, 0, m.now, &o);
+    ouc_qc3b_gate(&m.s, &o, &m.lease, &m.plan);
+    ouc_qc3b_decide(&m.s, &o, &m.lease, &m.r, 1, &m.plan);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.plan.record_mv == 8600 && !m.plan.target_mv,
+           "decide asks for the anchor record, no step");
+    m.plan.record_mv = 0; /* the kernel found the field moved and did not write */
+    ouc_qc3b_finish(&m.s, &o, &m.plan, 0, &m.r, 1);
+    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && m.s.reason == OUC_QC3B_R_READ_FAILED && m.s.base_mv == 9000 &&
+               m.s.expect_mv == 9000 && !m.s.anchored && !m.s.last_step_ns,
+           "record not written: reason 7, base and record unchanged");
+
+    sim_stale(&m, 9000, 8550);
+    sim_round(&m);
+    m.v.cur_adp_volt = 9200; /* stock reopened the path between calls: new session */
+    sim_after(&m, 700);
+    EXPECT(m.s.base_mv == 9200 && !m.record_writes && m.s.anchor_mv == 8600,
+           "stock rewrites the record between calls: session reset, the count starts over");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8600 && m.s.base_mv == 8600,
+           "... and anchors in the new session");
+
+    sim_prime(&m, 8400, 8800);
+    m.r.vbus_mv = 8450;
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && !m.record_writes,
+           "raised session: never re-anchors");
+    sim_prime(&m, 9000, 9000);
+    m.s.last_step_ns = T0 - MS(5000);
+    m.r.vbus_mv = 8550;
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.v.cur_adp_volt == 9000 && !m.record_writes, "at base after a step of ours: never re-anchors");
+
+    sim_init(&m, 8600);
+    m.r.vbus_mv = 8900;
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8600 && !m.record_writes,
+           "VBUS above the record: never re-anchors (reason 13)");
+
+    sim_stale(&m, 9000, 8550);
+    m.lease.active = 0;
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && !m.record_writes, "no lease: never re-anchors");
+
+    sim_stale(&m, 5400, 4800);
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 5000 && m.s.base_mv == 5000,
+           "grid floor: VBUS 4800 under record 5400 anchors at 5000");
+    EXPECT(ouc_qc3b_grid(8550, 9000, OUC_QC3B_ADP_MIN_MV) == 8600 && ouc_qc3b_grid(8500, 9000, 5000) == 8400 &&
+               ouc_qc3b_grid(8700, 9000, 5000) == 8600 && ouc_qc3b_grid(4100, 5400, 5000) == 5000,
+           "anchor grid: through cur, nearest VBUS, ties down, never below 5000");
+
+    sim_init(&m, 9000);
+    ouc_qc3b_observe(&m.v, 9000, 0, T0, &o);
+    ouc_qc3b_log_init(&g);
+    ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_HOLD_VMAX, 1);
+    o.now_ns = T0 + MS(700);
+    EXPECT(ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_RE_ANCHORED, 1), "log: a re-anchor prints even within 2 s");
+}
+
 static void test_hard_caps(void)
 {
     struct sim m;
@@ -1080,6 +1235,7 @@ int main(void)
     test_follow();
     test_hold_reasons();
     test_diag_log();
+    test_reanchor();
     test_hard_caps();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");

@@ -180,6 +180,8 @@ pub fn reason_text(code: u32) -> String {
         21 => "降压请求无响应，本次插入停止辅助",
         // KPM 0.2.4 safe exit: stock left the charge pump until unplug.
         22 => "已退出电荷泵，交给普通充电（本次插入不再升压）",
+        // KPM 0.2.4: SOC at or above 85 %, no up step.
+        23 => "电量已到 85 %，不再升压",
         other => return format!("未知原因（{other}）"),
     }
     .into()
@@ -681,14 +683,14 @@ mod tests {
             reply(&sys, INFO, bad);
             assert!(qc3b_info(&sys).is_err(), "{bad:?}");
         }
-        let texts: Vec<_> = (0..=23).map(reason_text).collect();
+        let texts: Vec<_> = (0..=24).map(reason_text).collect();
         assert_eq!(texts, [
             "暂无数据", "未租约", "非 B 类或非平台 QC", "签名不符，不调压", "电荷泵未在调节", "原厂本轮已调压",
             "调压间隔未到", "读数失败", "升压中", "电流或功率到上限，降压", "电池电压或电流到上限，降压",
             "已到上限，保持", "退回基准电压", "VBUS 与记录不符", "电压记录已到上限", "充电器电流已到上限",
             "功率已到上限", "电池电流已到上限", "电池电压接近满充", "充电器不跟随升压，本次插入不再升",
             "电压记录偏高，已按实测校正", "降压请求无响应，本次插入停止辅助",
-            "已退出电荷泵，交给普通充电（本次插入不再升压）", "未知原因（23）",
+            "已退出电荷泵，交给普通充电（本次插入不再升压）", "电量已到 85 %，不再升压", "未知原因（24）",
         ]);
     }
 

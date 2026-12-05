@@ -276,13 +276,16 @@ impl Client {
         self.wanted = wanted;
         // Once at startup, to clear a lease a previous instance left; then
         // only while boost is wanted, or to check after a failed poll.
+        // Every load attempt follows a list in the same tick.
         let list = self.loaded != Some(true) && (wanted || !self.listed);
-        if (list || self.relist) && now >= self.next_list {
+        let load_due = wanted && self.loaded == Some(false) && now >= self.next_load;
+        if (list || self.relist) && (now >= self.next_list || load_due) {
             self.listed = true;
             self.next_list = now + LIST_S;
             match loaded(sys) {
                 Ok(found) => {
                     self.list_failed = false;
+                    self.load_failed &= !found;
                     self.loaded = Some(found);
                     // After a failed poll the next one keeps its cadence.
                     if !self.relist {
@@ -298,7 +301,13 @@ impl Client {
             self.next_load = now + LOAD_RETRY_S;
             self.refused = false;
             self.load_failed = load(sys).is_err();
-            if !self.load_failed {
+            if self.load_failed {
+                // A timed-out load may still have loaded the KPM: list on
+                // the next tick, and load again only once a list succeeds
+                // without `ouc`.
+                self.loaded = None;
+                self.next_list = now;
+            } else {
                 self.loaded = Some(true);
                 self.forget();
             }
@@ -727,9 +736,14 @@ mod tests {
         reply(&sys, "kpm load /data/adb/modules/ouc/ouc.kpm", None);
         kpm.tick(&sys, &lease, true, 130.0);
         assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
+        // A failed load may have timed out after loading: unknown until the
+        // list on the next tick.
+        assert_eq!(kpm.known_loaded(), None);
+        kpm.tick(&sys, &lease, true, 131.0);
+        assert_eq!(calls(&sys), ["kpm list"]);
         assert_eq!(kpm.known_loaded(), Some(false));
         reply(&sys, "kpm list", None);
-        kpm.tick(&sys, &lease, true, 160.0);
+        kpm.tick(&sys, &lease, true, 161.0);
         assert_eq!(calls(&sys), ["kpm list"]);
         assert_eq!(kpm.known_loaded(), Some(false));
     }
@@ -856,10 +870,46 @@ mod tests {
         for now in 11..70 {
             kpm.tick(&sys, &lease, true, f64::from(now));
         }
-        assert_eq!(calls(&sys), ["kpm list"]); // listed again at 40 s, load waits for 70 s
+        // Listed right after the failed load, then at 41 s; the load waits
+        // for 70 s and lists first.
+        assert_eq!(calls(&sys), ["kpm list", "kpm list"]);
         kpm.tick(&sys, &lease, true, 70.0);
         assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
         assert_eq!(kpm.report(&assist(ASSIST), true, 70.0).qc3b.reason, "KPM 加载失败，按原厂策略");
+    }
+
+    #[test]
+    fn a_timed_out_load_is_listed_before_any_retry() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some(""));
+        // Timed out, though the KPM did load.
+        reply(&sys, "kpm load /data/adb/modules/ouc/ouc.kpm", None);
+        reply(&sys, STATUS, Some("3"));
+        reply(&sys, LEASE_LINE, Some("0"));
+        v2(&sys);
+        let mut kpm = Client::default();
+        let lease = buck(LEASE);
+        kpm.tick(&sys, &lease, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
+        assert_eq!(kpm.known_loaded(), None);
+        assert_eq!(kpm.report(&lease, true, 0.0).reason, "KPM 加载失败，按原厂策略");
+        // The next tick lists; a failed list does not lead to a load either.
+        reply(&sys, "kpm list", None);
+        for now in 1..31 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+        }
+        assert_eq!(calls(&sys), ["kpm list"]);
+        // `ouc` is listed: no second load.
+        reply(&sys, "kpm list", Some("ouc"));
+        kpm.tick(&sys, &lease, true, 31.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, LEASE_LINE, STATUS, INFO]);
+        let report = kpm.report(&lease, true, 31.0);
+        assert!(report.loaded && report.lease);
+        for now in 32..200 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+        }
+        let later = calls(&sys);
+        assert!(later.iter().all(|line| !line.starts_with("kpm list") && !line.starts_with("kpm load")), "{later:?}");
     }
 
     #[test]

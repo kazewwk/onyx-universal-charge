@@ -29,6 +29,9 @@ const KPM_LOCK: &str = "/data/adb/ouc/kpm.lock";
 // Every external command (ksud, getprop, setprop, ...) is killed after this,
 // and waiting for the KPM lock is bounded the same way.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+// Except `ksud kpm load`: hook install plus RCU sync can take longer on a busy
+// boot.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const KPM_LOCK_WAIT: Duration = Duration::from_secs(3);
 // ctl transactions wait for the daemon tick holding the operation lock; a
 // tick stuck on timed-out ksud calls can take several seconds.
@@ -276,6 +279,13 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> io::Result<mpsc::Receiver
     Ok(rx)
 }
 
+fn command_limit(program: &str, args: &[&str]) -> Duration {
+    match (program, args) {
+        (KSUD, ["kpm", "load", _]) => LOAD_TIMEOUT,
+        _ => COMMAND_TIMEOUT,
+    }
+}
+
 // Runs a command for at most `limit`: polled with try_wait, then killed and
 // reaped, which fails with TimedOut.
 fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<String> {
@@ -348,7 +358,7 @@ impl Sys for RealSys {
             return Err(command_denied());
         }
         let _serial = if program == KSUD { Some(self.lock(KPM_LOCK, KPM_LOCK_WAIT)?) } else { None };
-        run_within(program, args, COMMAND_TIMEOUT)
+        run_within(program, args, command_limit(program, args))
     }
 
     // All device mutations, including temporary files, locks and metadata, enter here.
@@ -580,6 +590,14 @@ mod bounded_tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert!(run_within("/nonexistent/oucd-test", &[], COMMAND_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn only_the_kpm_load_gets_ten_seconds() {
+        assert_eq!(command_limit(KSUD, &["kpm", "load", KPM_FILE]), Duration::from_secs(10));
+        assert_eq!(command_limit(KSUD, &["kpm", "list"]), Duration::from_secs(3));
+        assert_eq!(command_limit(KSUD, &["kpm", "control", "ouc", "status"]), Duration::from_secs(3));
+        assert_eq!(command_limit("getprop", &["ro.product.device"]), Duration::from_secs(3));
     }
 
     #[test]

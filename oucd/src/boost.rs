@@ -374,7 +374,7 @@ impl Boost {
 mod tests {
     use super::*;
 
-    const ASSIST: Qc3b = Qc3b { vmax_mv: 9000, ibus_ma: 2300 };
+    const ASSIST: Qc3b = Qc3b { vmax_mv: 9500, ibus_ma: 2300 };
 
     struct Plug {
         boost: Boost,

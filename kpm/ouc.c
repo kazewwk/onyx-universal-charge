@@ -7,10 +7,12 @@
  *  - Buck: strategy_buckchg_monitor_workfunc runs with the leased PD / QC2 /
  *    QC3 defaults written into g_buckchg_info and restored right after.
  *  - QC3 B (optional, docs/13_kpm_v2.md 2.2): after the stock
- *    mca_qc_quick_charge_regulation() round, step the adapter by one absolute
- *    request of up to 200 mV (protocol_class_qc_set_volt) inside the leased
- *    VBUS, IBUS and power caps, checked against the measured VBUS, and step
- *    back to the session base when the lease ends or the module unloads.
+ *    mca_qc_quick_charge_regulation() round, step the adapter by up to 200 mV
+ *    with one absolute request (protocol_class_qc_set_volt; a down step asks
+ *    199 mV under its target) inside the leased VBUS, IBUS and power caps,
+ *    checked against the measured VBUS, and step back to the session base
+ *    when the lease ends or the module unloads; a session whose down steps
+ *    VBUS does not follow is released to stock.
  *    Decisions live in ouc-qc3b.h, the driver layout in ouc-mca.h. If any of
  *    its symbols is missing the Buck lease still works.
  *    Each decision is logged to dmesg as "ouc: qc3b r=..." when its reason
@@ -343,9 +345,15 @@ static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before
             plan.record_mv = 0;
     }
     if (plan.target_mv && info &&
-        ouc_qc3b_target_safe(seen.cur_mv, plan.target_mv, lease.active ? lease.limits.vmax_mv : 0)) {
-        /* Absolute request; sleeps ~50 ms per 200 mV while VBUS settles (P:205-263). */
-        stepped = qc_set_volt(QC_PORT, plan.target_mv) == 0;
+        ouc_qc3b_request_safe(seen.cur_mv, plan.target_mv, plan.request_mv,
+                              lease.active ? lease.limits.vmax_mv : 0)) {
+        /*
+         * Absolute request; sleeps ~50 ms per 200 mV while VBUS settles
+         * (P:205-263). A down step requests 199 mV under its target so the
+         * ADSP's truncating division sends one pulse (ouc-qc3b.h); the record
+         * is always the target.
+         */
+        stepped = qc_set_volt(QC_PORT, plan.request_mv) == 0;
         if (stepped && info->proc_data.cur_adp_volt == seen.cur_mv)
             info->proc_data.cur_adp_volt = plan.target_mv;
     }
@@ -591,18 +599,25 @@ static int qc3b_raised_mv(uint64_t now)
     return ouc_qc3b_drain_wait(&qc3b_session, now) ? qc3b_session.expect_mv - qc3b_session.base_mv : 0;
 }
 
+/* mV above the session base of a released session (it does not walk back), else 0; state_lock held. */
+static int qc3b_released_mv(uint64_t now)
+{
+    return qc3b_session.released && ouc_qc3b_active(&qc3b_session, now) ?
+               qc3b_session.expect_mv - qc3b_session.base_mv : 0;
+}
+
 /*
  * Unload, before `stopping`: end the QC3 B lease and give the regulation hook
  * up to OUC_QC3B_EXIT_WAIT_MS to walk a raised VBUS back to the session base
  * (one step every other round). Sleeps without the lock; new qc3b leases are
  * refused meanwhile. Unplugged or stopped, rounds stop coming and the wait
- * ends 2 s after the last one.
+ * ends 2 s after the last one; a released session is not waited for.
  */
 static void qc3b_drain(void)
 {
     unsigned long flags;
     unsigned int waited = 0;
-    int raised;
+    int raised, released;
 
     flags = lock_state();
     qc3b_draining = true;
@@ -617,7 +632,13 @@ static void qc3b_drain(void)
         raised = qc3b_raised_mv(mono_ns());
         unlock_state(flags);
     }
-    if (raised)
+    flags = lock_state();
+    released = qc3b_released_mv(mono_ns());
+    unlock_state(flags);
+    if (released)
+        pr_warn("ouc: QC3 B released %d mV above base (down steps not followed), left to stock regulation\n",
+                released);
+    else if (raised)
         pr_warn("ouc: QC3 B still %d mV above base after %u ms, left to stock regulation\n", raised, waited);
     else if (waited)
         pr_info("ouc: QC3 B back at base after %u ms\n", waited);

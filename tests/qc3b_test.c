@@ -2183,6 +2183,65 @@ static void test_safe_action(void)
            "action: an exit starts the in-a-row runs over");
 }
 
+/* 0.2.4: the unplug hook, before stock's USB disconnect / connect event, starts a new plug. */
+static void test_unplug(void)
+{
+    static const int others[] = { 2, 3, 0x0f, 0x100, -1 };
+    struct sim m;
+    unsigned long long last_call;
+    unsigned int i;
+    int kept = 1;
+
+    EXPECT(OUC_QC3B_EVENT_USB_DISCONNECT == 0 && OUC_QC3B_EVENT_USB_CONNECT == 1 && ouc_qc3b_plug_event(0) &&
+               ouc_qc3b_plug_event(1) && !ouc_qc3b_plug_event(2) && !ouc_qc3b_plug_event(0x100) &&
+               !ouc_qc3b_plug_event(-1),
+           "unplug: events 0x00 (disconnect) and 0x01 (connect) only");
+
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    sim_after(&m, 700);
+    last_call = m.s.last_call_ns;
+    for (i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+        if (ouc_qc3b_unplug(&m.s, &m.g, others[i]) != 0)
+            kept = 0;
+        if (!m.g.tainted || !m.g.exited || !m.g.err_set || m.g.exits != 1 || m.g.trigger != OUC_QC3B_TRIG_SOC ||
+            m.s.base_mv != 8400 || m.s.last_call_ns != last_call)
+            kept = 0;
+    }
+    EXPECT(kept, "unplug: any other event leaves plug and session alone");
+    EXPECT(ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_DISCONNECT) == 1 && !m.g.tainted && !m.g.exited &&
+               !m.g.err_set && m.g.trigger == OUC_QC3B_TRIG_NONE && !m.g.exits && !m.g.ibat_over &&
+               !m.g.ibus_over && !m.g.power_over,
+           "unplug: disconnect clears a tainted (exited) plug and says so (logged once)");
+    EXPECT(!m.s.base_mv && !m.s.expect_mv && !m.s.last_call_ns && !m.s.verify && !ouc_qc3b_active(&m.s, m.now) &&
+               ouc_qc3b_report(&m.s, m.now) == 0,
+           "unplug: ... and the session: qc3b-info reads no data");
+    EXPECT(ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_CONNECT) == 0 && !m.g.tainted,
+           "unplug: the connect after it finds nothing tainted (no second log line)");
+
+    sim_tainted(&m);
+    m.r.ibus_ma = 2601;
+    sim_after(&m, 700);
+    EXPECT(m.g.ibus_over == 1 && ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_CONNECT) == 1 && !m.g.tainted &&
+               !m.g.ibus_over,
+           "unplug: connect clears a tainted plug that never exited, runs included");
+
+    /* The case it is for: a raised plug unplugged before its exit, oucd leasing only ~20 s into the next plug. */
+    sim_tainted(&m);
+    ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_DISCONNECT);
+    m.v.cur_adp_volt = 9000;
+    m.lease.active = 0;
+    sim_after(&m, 20000);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && !m.exits && !m.ret && m.v.total_err == 0 && !m.readings_taken,
+           "unplug: the next plug's unleased rounds keep quick charge (no exit)");
+    sim_tainted(&m);
+    m.v.cur_adp_volt = 9000;
+    m.lease.active = 0;
+    sim_after(&m, 20000);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_LEASE && m.ret == OUC_QC3B_SAFE_RET,
+           "unplug: without the hook the taint carries over and the next plug exits at once");
+}
+
 int main(void)
 {
     test_layout();
@@ -2214,6 +2273,7 @@ int main(void)
     test_safe_triggers();
     test_lease_end();
     test_safe_action();
+    test_unplug();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");
     return failures != 0;

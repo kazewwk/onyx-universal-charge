@@ -17,6 +17,7 @@
  *   ouc_qc3b_plug_observe()  before the gate: is this still the raised plug
  *   ouc_qc3b_safe_check()    after the decision: does the plug leave the CP
  *   ouc_qc3b_plug_finish()   an up step that went out taints the plug
+ *   ouc_qc3b_unplug()        stock's USB disconnect / connect event: new plug
  * Session and plug are copied out of and back into the KPM's locked state;
  * nothing here sleeps or locks.
  *
@@ -98,12 +99,19 @@
  *    leaving the charge pump instead of lowering VBUS:
  *      taint: set when one of our up requests went out (set_volt returned 0).
  *        It belongs to the plug, not the session: stale gaps, stock moving
- *        cur_adp_volt, stock stopping and reopening the path keep it. It is
+ *        cur_adp_volt, stock stopping and reopening the path keep it. The
+ *        unplug clears it: the KPM hooks stock's strategy event handler
+ *        (mca_quick_charge_process_event, Q:3502) and a USB disconnect or
+ *        connect event (0x00 / 0x01) resets plug and session
+ *        (ouc_qc3b_unplug()). Without that hook, and as a second line, it is
  *        cleared by a regulation round of another type (DT signature holding,
  *        not QC3 B), or, after an exit, by a witnessed round whose
  *        proc_data.total_err is back at 0, or at most 10 when the exit had
  *        raised it to 11: total_err only grows, and only the unplug clears it
  *        (memset of proc_data, Q:3494-3500), so that round is a new plug.
+ *        Without the hook a raised plug unplugged before its exit stays
+ *        tainted into the next QC3 B plug, which then exits at its first
+ *        unleased round.
  *      triggers, tainted plugs only, in every round that sees QC3 B with the
  *        DT signature holding, released or not:
  *        the QC3 B lease has ended (qc3b off, off, TTL expiry, unload): a
@@ -250,7 +258,8 @@ struct ouc_qc3b_readings {
 
 /*
  * One plug-in's safe exit state (header comment). Not part of the session:
- * ouc_qc3b_reset() never touches it; only ouc_qc3b_plug_observe() clears it.
+ * ouc_qc3b_reset() never touches it; ouc_qc3b_unplug() and
+ * ouc_qc3b_plug_observe() clear it.
  */
 struct ouc_qc3b_plug {
     int tainted;                     /* one of our up requests went out in this plug */
@@ -896,6 +905,34 @@ static inline void ouc_qc3b_plug_finish(struct ouc_qc3b_plug *g, const struct ou
 {
     if (stepped && p->target_mv > o->cur_mv)
         g->tainted = 1;
+}
+
+/* Stock strategy events (include/mca/common/mca_event.h:25-26) that mean a new plug. */
+enum {
+    OUC_QC3B_EVENT_USB_DISCONNECT = 0x00,
+    OUC_QC3B_EVENT_USB_CONNECT = 0x01,
+};
+
+static inline int ouc_qc3b_plug_event(int event)
+{
+    return event == OUC_QC3B_EVENT_USB_DISCONNECT || event == OUC_QC3B_EVENT_USB_CONNECT;
+}
+
+/*
+ * The unplug hook (kpm/ouc.c before_event), before stock handles `event`: a
+ * USB disconnect or connect starts a new plug, plug state and session from
+ * scratch (qc3b-info reads "no data"). Returns 1 when that cleared a tainted
+ * plug, else 0; any other event changes nothing.
+ */
+static inline int ouc_qc3b_unplug(struct ouc_qc3b_session *s, struct ouc_qc3b_plug *g, int event)
+{
+    int was_tainted = g->tainted;
+
+    if (!ouc_qc3b_plug_event(event))
+        return 0;
+    ouc_qc3b_plug_init(g);
+    ouc_qc3b_init(s);
+    return was_tainted;
 }
 
 static inline const char *ouc_qc3b_trigger_name(int trigger)

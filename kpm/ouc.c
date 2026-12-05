@@ -15,9 +15,11 @@
  *    plug is tainted (a raise cannot be undone on device): when the lease
  *    ends (also on unload) or a battery / bus limit is crossed, the round
  *    makes stock leave the charge pump for the rest of the plug (safe exit:
- *    proc_data.total_err = 11 and a nonzero return value).
- *    Decisions live in ouc-qc3b.h, the driver layout in ouc-mca.h. If any of
- *    its symbols is missing the Buck lease still works.
+ *    proc_data.total_err = 11 and a nonzero return value). A third hook,
+ *    before stock's strategy event handler, clears the plug state on USB
+ *    disconnect / connect (optional too). Decisions live in ouc-qc3b.h, the
+ *    driver layout in ouc-mca.h. If any of its symbols is missing the Buck
+ *    lease still works.
  *    Each decision is logged to dmesg as "ouc: qc3b r=..." when its reason
  *    changes (at most every 2 s) and every 30 s while leased, raised or
  *    tainted; a safe exit as "ouc: QC3 B safe exit (...)".
@@ -90,6 +92,7 @@ static int (*fg_current)(int *ua);
 static int (*fg_soc)(void); /* optional: without it no SOC up gate and no SOC exit */
 static void *(*find_votable)(const char *name);
 static int (*votable_result)(void *votable);
+static void *event_fn; /* static mca_quick_charge_process_event, the unplug hook */
 /* Hook context only (the monitor work never runs twice at once). */
 static void *div2_single;
 static bool layout_logged;
@@ -105,10 +108,13 @@ static struct ouc_qc3b_limits qc3b_limits;
 static uint64_t qc3b_deadline_ns;
 static struct ouc_qc3b_session qc3b_session;
 static struct ouc_qc3b_plug qc3b_plug; /* safe exit, per plug (ouc-qc3b.h) */
+static unsigned int qc3b_plug_gen;     /* bumped by the unplug hook (qc3b_run drops an older copy) */
 static unsigned int regulation_calls;
+static unsigned int event_calls;
 static bool sig_ok;
 static bool hooked;
 static bool qc_hooked;
+static bool event_hooked;
 static bool qc3b_draining; /* unload is walking VBUS back: no new qc3b lease */
 static bool stopping;
 
@@ -348,6 +354,7 @@ static int qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_
     int stepped = 0;
     int was_tainted, trigger;
     int ret = 0;
+    unsigned int gen;
 
     r.vbus_mv = r.ibus_ma = r.vbat_mv = r.ibat_ma = r.ibat_vote_ma = 0;
     r.soc_pct = -1;
@@ -356,6 +363,7 @@ static int qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_
     now = mono_ns();
     session = qc3b_session;
     plug = qc3b_plug;
+    gen = qc3b_plug_gen;
     lease.active = qc3b_deadline_ns > now;
     lease.limits = ouc_qc3b_clamp(qc3b_limits);
     unlock_state(flags);
@@ -428,8 +436,15 @@ static int qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_
         pr_info("ouc: QC3 B plug raised (up step to %d mV went out), safe exit armed\n", plan.target_mv);
 
     flags = lock_state();
-    qc3b_session = session;
-    qc3b_plug = plug;
+    /*
+     * An unplug event during this round (stock's disconnect waits for the
+     * round in cancel_delayed_work_sync, Q:3490) already started a new plug:
+     * this copy belongs to the old one and must not bring its taint back.
+     */
+    if (gen == qc3b_plug_gen) {
+        qc3b_session = session;
+        qc3b_plug = plug;
+    }
     if (plan.skip)
         ++skip_count;
     unlock_state(flags);
@@ -485,6 +500,43 @@ static void after_regulation(hook_fargs1_t *args, void *unused)
     unlock_state(flags);
 }
 
+/*
+ * Before stock's strategy event handler mca_quick_charge_process_event(event,
+ * value, data) (Q:3502), from whatever context stock sends events in: a USB
+ * disconnect or connect starts a new plug (ouc_qc3b_unplug()). Only our own
+ * state under state_lock: no MCA field, `data` untouched, no sleep. On
+ * disconnect stock then clears is_platform_qc (Q:433), so a round starting
+ * later sees no QC3 B, and waits for a round already running before its
+ * memset (Q:3490, Q:3538-3541); that round drops its copy (qc3b_plug_gen).
+ */
+static void before_event(hook_fargs3_t *args, void *unused)
+{
+    unsigned long flags;
+    int event = (int)args->arg0;
+    int cleared;
+
+    (void)unused;
+    if (!ouc_qc3b_plug_event(event))
+        return;
+
+    flags = lock_state();
+    if (stopping) {
+        unlock_state(flags);
+        return;
+    }
+    ++event_calls;
+    cleared = ouc_qc3b_unplug(&qc3b_session, &qc3b_plug, event);
+    ++qc3b_plug_gen;
+    unlock_state(flags);
+
+    if (cleared)
+        pr_info("ouc: QC3 B unplug, plug state cleared\n");
+
+    flags = lock_state();
+    --event_calls;
+    unlock_state(flags);
+}
+
 /* Exported names are unique; prefer the owning module, then any. */
 static unsigned long lookup_export(const char *qualified, const char *name)
 {
@@ -529,6 +581,18 @@ static void qc3b_install(void)
     }
     qc_hooked = true;
     pr_info("ouc: QC3 B regulation hook installed, lease off\n");
+
+    /* Static, registered as the quick charge strategy's event callback (Q:5682); no after callback. */
+    event_fn = (void *)kallsyms_lookup_name(QUICK_MODULE "mca_quick_charge_process_event");
+    err = event_fn ? hook_wrap3(event_fn, before_event, NULL, NULL) : 0;
+    if (!event_fn || err) {
+        pr_warn("ouc: no unplug hook: a raised plug's safe exit can carry over to the next QC3 B plug"
+                " (symbol=%d err=%d)\n",
+                !!event_fn, err);
+        return;
+    }
+    event_hooked = true;
+    pr_info("ouc: QC3 B unplug hook installed\n");
 }
 
 static long ouc_init(const char *args, const char *event, void *reserved)
@@ -749,18 +813,19 @@ static long ouc_exit(void *reserved)
     deadline_ns = 0;
     limits.mask = 0;
     qc3b_deadline_ns = 0;
-    pending = monitor_calls + regulation_calls;
+    pending = monitor_calls + regulation_calls + event_calls;
     unlock_state(flags);
 
     /*
      * Keep the after hooks installed until any invocation that could have
-     * written has returned. A raised plug that qc3b_drain() could not make
-     * exit (no regulation round) is left to stock (still within 9.5 V).
+     * written has returned (the unplug hook counts while it runs). A raised
+     * plug that qc3b_drain() could not make exit (no regulation round) is
+     * left to stock (still within 9.5 V).
      */
     while (pending) {
         sleep_ms(10);
         flags = lock_state();
-        pending = monitor_calls + regulation_calls;
+        pending = monitor_calls + regulation_calls + event_calls;
         unlock_state(flags);
     }
     if (sync_tasks) {
@@ -768,11 +833,15 @@ static long ouc_exit(void *reserved)
         hook_unwrap_remove(monitor_fn, before_monitor, after_monitor, 0);
         if (qc_hooked)
             hook_unwrap_remove(regulation_fn, before_regulation, after_regulation, 0);
+        if (event_hooked)
+            hook_unwrap_remove(event_fn, before_event, NULL, 0);
         sync_tasks();
     }
     hook_unwrap(monitor_fn, before_monitor, after_monitor);
     if (qc_hooked)
         hook_unwrap(regulation_fn, before_regulation, after_regulation);
+    if (event_hooked)
+        hook_unwrap(event_fn, before_event, NULL);
 
     info = *info_slot;
     if (info == initial_info && signature_matches(info, true, false))

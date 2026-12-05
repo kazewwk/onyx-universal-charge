@@ -26,7 +26,7 @@
     game_apps: ["com.miHoYo.Yuanshen", "com.tencent.tmgp.sgame", "com.tencent.ig"],
     cooler: "auto",
     bypass: { enabled: false, only_game: true, soc_min: 20 },
-    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 3000, pd_chg_ma: 4000, qc2_in_ma: 1800, qc2_chg_ma: 4000, qc3_in_ma: 2000, qc3b: true, qc3b_vmax_mv: 9000, qc3b_ibus_ma: 2300 },
+    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 3000, pd_chg_ma: 4000, qc2_in_ma: 1800, qc2_chg_ma: 4000, qc3_in_ma: 2000, qc3b: true, qc3b_vmax_mv: 9500, qc3b_ibus_ma: 2300 },
   };
   const config = JSON.parse(JSON.stringify(DEFAULTS));
   const QC3B = /[?&]qc3b(&|$)/.test(location.search);

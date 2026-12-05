@@ -395,7 +395,7 @@ mod tests {
         assert_eq!((&s["kpm"]["lease"], &s["kpm"]["enabled"]), (&json!(false), &json!(false)));
         assert_eq!(s["kpm"]["qc3b"], json!({
             "lease": false, "active": false, "delta_mv": null, "vbus_mv": null, "ibus_ma": null,
-            "reason": "温控守护进程未运行"
+            "reason": "温控守护进程未运行", "exited": false
         }));
     }
 

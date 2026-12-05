@@ -368,7 +368,7 @@ static void test_up_sequence(void)
            "IBUS 1800 + gain 400 <= cap + 50: step to vmax 9000");
     sim_after(&m, 2000);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
-           "at vmax: hold (reason 11)");
+           "at vmax: hold (reason 14)");
     EXPECT(m.s.base_mv == 8400, "base stays at the session start");
 }
 

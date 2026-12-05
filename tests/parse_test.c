@@ -23,25 +23,49 @@ static enum ouc_command_kind parse(const char *s, struct ouc_request *r)
     return ouc_parse(s, r);
 }
 
-int main(void)
+static int cleared(const struct ouc_request *r)
+{
+    return r->ttl_ms == 0 && r->limits.mask == 0 && r->qc3b.vmax_mv == 0 && r->qc3b.ibus_ma == 0 &&
+           r->qc3b.pmax_mw == 0;
+}
+
+static int qc3b_is(const struct ouc_request *r, unsigned int ttl, unsigned int vmax, unsigned int ibus,
+                   unsigned int pmax)
+{
+    return r->ttl_ms == ttl && r->limits.mask == 0 && r->qc3b.vmax_mv == vmax && r->qc3b.ibus_ma == ibus &&
+           r->qc3b.pmax_mw == pmax;
+}
+
+static void test_lease(void)
 {
     struct ouc_request r;
 
-    EXPECT(parse("off", &r) == OUC_OFF && r.ttl_ms == 0 && r.limits.mask == 0, "off (request cleared)");
-    EXPECT(parse("status", &r) == OUC_STATUS, "status");
-    EXPECT(parse("skips", &r) == OUC_SKIPS, "skips");
+    EXPECT(parse("off", &r) == OUC_OFF && cleared(&r), "off (request cleared)");
+    EXPECT(parse("status", &r) == OUC_STATUS && cleared(&r), "status");
+    EXPECT(parse("skips", &r) == OUC_SKIPS && cleared(&r), "skips");
 
     EXPECT(parse("lease 8000 7 2000 3600 1600 3600 2000", &r) == OUC_LEASE &&
                r.ttl_ms == 8000 && r.limits.mask == 7 && r.limits.pd_in == 2000 &&
                r.limits.pd_chg == 3600 && r.limits.qc2_in == 1600 &&
                r.limits.qc2_chg == 3600 && r.limits.qc3_in == 2000,
-           "full lease accepted unchanged");
+           "v0.3 lease accepted unchanged");
+    EXPECT(parse("lease 8000 7 3000 4000 2000 4000 2000", &r) == OUC_LEASE &&
+               r.limits.pd_in == 3000 && r.limits.pd_chg == 4000 && r.limits.qc2_in == 2000 &&
+               r.limits.qc2_chg == 4000 && r.limits.qc3_in == 2000 && r.qc3b.vmax_mv == 0,
+           "v0.4 caps accepted unchanged (PD 3000/4000, QC2 2000/4000, QC3 2000)");
 
     /* Ceilings are compiled in: asking for more is clamped, never honoured. */
-    EXPECT(parse("lease 99999 1 3000 5000 3000 5000 3000", &r) == OUC_LEASE &&
-               r.ttl_ms == 10000 && r.limits.pd_in == 2000 && r.limits.pd_chg == 3600 &&
-               r.limits.qc2_in == 1600 && r.limits.qc2_chg == 3600 && r.limits.qc3_in == 2000,
-           "over-ceiling values clamped (PD 2000/3600, QC2 1600/3600, QC3 2000, ttl 10000)");
+    EXPECT(parse("lease 99999 1 3001 4001 2001 4001 2001", &r) == OUC_LEASE &&
+               r.ttl_ms == 10000 && r.limits.pd_in == 3000 && r.limits.pd_chg == 4000 &&
+               r.limits.qc2_in == 2000 && r.limits.qc2_chg == 4000 && r.limits.qc3_in == 2000,
+           "just over the caps clamped (PD 3000/4000, QC2 2000/4000, QC3 2000, ttl 10000)");
+    EXPECT(parse("lease 8000 7 9000 9000 9000 9000 9000", &r) == OUC_LEASE &&
+               r.limits.pd_in == OUC_PD_IN_MAX && r.limits.pd_chg == OUC_CHG_MAX &&
+               r.limits.qc2_in == OUC_QC2_IN_MAX && r.limits.qc2_chg == OUC_CHG_MAX &&
+               r.limits.qc3_in == OUC_QC3_IN_MAX,
+           "far over the caps clamped");
+    EXPECT(OUC_PD_IN_MAX == 3000 && OUC_QC2_IN_MAX == 2000 && OUC_QC3_IN_MAX == 2000 && OUC_CHG_MAX == 4000,
+           "cap constants");
     EXPECT(parse("lease 0 4 0 0 0 0 0", &r) == OUC_LEASE && r.ttl_ms == 1000 &&
                r.limits.pd_in == 500 && r.limits.qc3_in == 500,
            "under-floor values clamped to 500 mA / 1000 ms");
@@ -57,9 +81,90 @@ int main(void)
     EXPECT(parse("lease 8000 1 4294967296 3600 1600 3600 2000", &r) == OUC_INVALID, "u32 overflow rejected");
     EXPECT(parse("lease  8000 1 2000 3600 1600 3600 2000", &r) == OUC_INVALID, "double space rejected");
     EXPECT(parse("leasex", &r) == OUC_INVALID, "bad verb rejected");
+    EXPECT(parse("lease", &r) == OUC_INVALID && cleared(&r), "bare lease rejected, request cleared");
     EXPECT(parse("status ", &r) == OUC_INVALID, "status with trailing space rejected");
     EXPECT(parse("", &r) == OUC_INVALID, "empty rejected");
     EXPECT(parse(NULL, &r) == OUC_INVALID, "NULL rejected");
+}
+
+static void test_qc3b(void)
+{
+    struct ouc_request r;
+
+    EXPECT(parse("qc3b 8000 9000 2300 20000", &r) == OUC_QC3B && qc3b_is(&r, 8000, 9000, 2300, 20000),
+           "qc3b oucd default accepted");
+    EXPECT(parse("qc3b 1 8000 1000 10000", &r) == OUC_QC3B && qc3b_is(&r, 1, 8000, 1000, 10000),
+           "qc3b lower bounds accepted");
+    EXPECT(parse("qc3b 8000 9500 2500 22000", &r) == OUC_QC3B && qc3b_is(&r, 8000, 9500, 2500, 22000),
+           "qc3b upper bounds accepted");
+    EXPECT(parse("qc3b 8000 8500 1000 20000", &r) == OUC_QC3B && qc3b_is(&r, 8000, 8500, 1000, 20000),
+           "qc3b 8.5 V step accepted");
+
+    /* Out of range is rejected, not clamped. */
+    EXPECT(parse("qc3b 0 9000 2300 20000", &r) == OUC_INVALID && cleared(&r), "qc3b ttl 0 rejected");
+    EXPECT(parse("qc3b 8001 9000 2300 20000", &r) == OUC_INVALID && cleared(&r), "qc3b ttl 8001 rejected");
+    EXPECT(parse("qc3b 8000 7999 2300 20000", &r) == OUC_INVALID, "qc3b vmax 7999 rejected");
+    EXPECT(parse("qc3b 8000 9501 2300 20000", &r) == OUC_INVALID, "qc3b vmax 9501 rejected");
+    EXPECT(parse("qc3b 8000 12000 2300 20000", &r) == OUC_INVALID, "qc3b vmax 12 V rejected");
+    EXPECT(parse("qc3b 8000 9000 999 20000", &r) == OUC_INVALID, "qc3b ibus 999 rejected");
+    EXPECT(parse("qc3b 8000 9000 2501 20000", &r) == OUC_INVALID, "qc3b ibus 2501 rejected");
+    EXPECT(parse("qc3b 8000 9000 2300 9999", &r) == OUC_INVALID, "qc3b pmax 9999 rejected");
+    EXPECT(parse("qc3b 8000 9000 2300 22001", &r) == OUC_INVALID, "qc3b pmax 22001 rejected");
+    EXPECT(parse("qc3b 8000 9000 2300 4294967296", &r) == OUC_INVALID, "qc3b u32 overflow rejected");
+
+    EXPECT(parse("qc3b 8000 9000 2300", &r) == OUC_INVALID, "qc3b 3 values rejected");
+    EXPECT(parse("qc3b 8000 9000 2300 20000 1", &r) == OUC_INVALID, "qc3b 5 values rejected");
+    EXPECT(parse("qc3b 8000 9000 2300 20000 ", &r) == OUC_INVALID, "qc3b trailing space rejected");
+    EXPECT(parse("qc3b  8000 9000 2300 20000", &r) == OUC_INVALID, "qc3b double space rejected");
+    EXPECT(parse("qc3b 08000 9000 2300 20000", &r) == OUC_INVALID, "qc3b leading zero rejected");
+    EXPECT(parse("qc3b 8000 -9000 2300 20000", &r) == OUC_INVALID, "qc3b negative rejected");
+    EXPECT(parse("qc3b", &r) == OUC_INVALID, "bare qc3b rejected");
+    EXPECT(parse("qc3b ", &r) == OUC_INVALID, "qc3b with space only rejected");
+
+    EXPECT(parse("qc3b off", &r) == OUC_QC3B_OFF && cleared(&r), "qc3b off");
+    EXPECT(parse("qc3b-info", &r) == OUC_QC3B_INFO && cleared(&r), "qc3b-info");
+    EXPECT(parse("qc3b off ", &r) == OUC_INVALID, "qc3b off with trailing space rejected");
+    EXPECT(parse("qc3b  off", &r) == OUC_INVALID, "qc3b  off double space rejected");
+    EXPECT(parse("qc3boff", &r) == OUC_INVALID, "qc3boff rejected");
+    EXPECT(parse("qc3b-info ", &r) == OUC_INVALID, "qc3b-info with trailing space rejected");
+    EXPECT(parse("qc3b-infox", &r) == OUC_INVALID, "qc3b-infox rejected");
+    EXPECT(parse("qc3b info", &r) == OUC_INVALID, "qc3b info rejected");
+    EXPECT(parse("QC3B off", &r) == OUC_INVALID, "upper case rejected");
+}
+
+static void test_clamp_and_info(void)
+{
+    struct ouc_qc3b_limits in = { 12000, 9000, 99999 }, out;
+
+    out = ouc_qc3b_clamp(in);
+    EXPECT(out.vmax_mv == 9500 && out.ibus_ma == 2500 && out.pmax_mw == 22000,
+           "kernel clamp holds 9500 mV / 2500 mA / 22000 mW whatever is stored");
+    in.vmax_mv = 0;
+    in.ibus_ma = 0;
+    in.pmax_mw = 0;
+    out = ouc_qc3b_clamp(in);
+    EXPECT(out.vmax_mv == 8000 && out.ibus_ma == 1000 && out.pmax_mw == 10000, "kernel clamp floor");
+
+    EXPECT(ouc_qc3b_info(400, 9000, 2300, OUC_QC3B_R_UP) == (20 | (180 << 8) | (92 << 16) | (8 << 24)),
+           "qc3b-info packing");
+    EXPECT(ouc_qc3b_info(0, 0, 0, OUC_QC3B_R_NONE) == 0, "qc3b-info no data is 0");
+    EXPECT(ouc_qc3b_info(-200, -1, -1, OUC_QC3B_R_RETURN) == (12 << 24), "qc3b-info negatives read as 0");
+    EXPECT(ouc_qc3b_info(19, 49, 24, 0) == 0, "qc3b-info truncates to units");
+    EXPECT(ouc_qc3b_info(100000, 100000, 100000, 63) == 0x3fffffffL, "qc3b-info saturates, stays non-negative");
+    EXPECT(ouc_qc3b_info(5100, 12750, 6375, 64 + OUC_QC3B_R_HOLD) ==
+               (255 | (255 << 8) | (255L << 16) | ((long)OUC_QC3B_R_HOLD << 24)),
+           "qc3b-info byte edges and reason mask");
+    EXPECT(OUC_ST_QC3B_LEASE == 64 && OUC_ST_QC3B_ACTIVE == 128 && OUC_ST_APPLY_SHIFT == 8, "status bits 6 and 7");
+    EXPECT(OUC_QC3B_R_NO_LEASE == 1 && OUC_QC3B_R_SIGNATURE == 3 && OUC_QC3B_R_READ_FAILED == 7 &&
+               OUC_QC3B_R_UP == 8 && OUC_QC3B_R_HOLD == 11 && OUC_QC3B_R_RETURN == 12,
+           "reason codes match docs/13_kpm_v2.md");
+}
+
+int main(void)
+{
+    test_lease();
+    test_qc3b();
+    test_clamp_and_info();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");
     return failures != 0;

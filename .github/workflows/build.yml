@@ -40,6 +40,16 @@ jobs:
           gcc -std=gnu11 -Wall -Wextra -Werror -o "$RUNNER_TEMP/parse_test" tests/parse_test.c
           "$RUNNER_TEMP/parse_test"
 
+      - name: KPM QC3 B decision and layout test (host gcc)
+        run: |
+          gcc -std=gnu11 -Wall -Wextra -Werror -o "$RUNNER_TEMP/qc3b_test" tests/qc3b_test.c
+          "$RUNNER_TEMP/qc3b_test"
+
+      - name: KPM cross-compile with warnings as errors, list undefined symbols
+        run: |
+          make -B -C kpm TARGET_COMPILE=aarch64-linux-gnu- KP_DIR="$GITHUB_WORKSPACE/.kp-sdk" CFLAGS=-Werror
+          aarch64-linux-gnu-nm -u kpm/ouc.kpm
+
       - name: Install stable Rust and the Android target
         run: rustup toolchain install stable --profile minimal && rustup target add aarch64-linux-android
 

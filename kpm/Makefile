@@ -21,7 +21,7 @@ all: ouc.kpm
 ouc.kpm: ouc.o
 	$(CC) -r -nostdlib -no-pie -o $@ $^
 
-ouc.o: ouc.c ouc-control.h
+ouc.o: ouc.c ouc-control.h ouc-mca.h ouc-qc3b.h
 	$(CC) $(CFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 clean:

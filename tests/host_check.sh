@@ -98,4 +98,13 @@ out=$(sh "$summary_dir/action.sh")
 check 'action summary: state' grep -qF '智能温控 场景电流上限 · 输入功率 18500 mW' <<<"$out"
 check 'action summary: boost' grep -qFx '快充提升 正在提升 · PD 固定档' <<<"$out"
 
+# v0.4: keys come sorted, so kpm.qc3b sits before kpm.reason.
+cat > "$summary_dir/bin/oucd" <<'JSON'
+#!/bin/sh
+echo '{"charger":{"label":"QC3 B 类","power_mw":19800},"control":{"limiter":"none"},"kpm":{"enabled":true,"hooked":true,"lease":false,"loaded":true,"qc3b":{"active":true,"delta_mv":600,"ibus_ma":2280,"lease":true,"reason":"已到上限，保持","vbus_mv":9080},"reason":"QC3 B 类走电荷泵，由 QC3 B 类升压处理","sig_ok":true,"values":null},"state":"full","ts":1}'
+JSON
+out=$(sh "$summary_dir/action.sh")
+check 'action summary: boost skips qc3b' grep -qFx '快充提升 未提升 · QC3 B 类走电荷泵，由 QC3 B 类升压处理' <<<"$out"
+check 'action summary: qc3b line' grep -qFx 'QC3 B 升压 已抬高 600 mV · 已到上限，保持' <<<"$out"
+
 printf '\n%d shell checks passed\n' "$pass"

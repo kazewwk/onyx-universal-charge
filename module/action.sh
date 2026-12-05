@@ -36,15 +36,40 @@ if [ -x "$OUC_MODULE/bin/oucd" ] && oucd_status=$("$OUC_MODULE/bin/oucd" ctl sta
     [ -z "$oucd_power" ] || oucd_power="$oucd_power mW"
     printf '智能温控 %s · 输入功率 %s · 限制因素 %s\n' \
         "${oucd_state:-—}" "${oucd_power:-—}" "${oucd_limiter:-—}"
-    # Boost (KPM lease): first "lease" / "reason" after "kpm".
+    # Boost (KPM lease): first "lease" / "reason" after "kpm", once the nested
+    # "qc3b" object (no braces inside) is cut out; keys come sorted.
     kpm_part=${oucd_status#*\"kpm\":}
     if [ "$kpm_part" != "$oucd_status" ]; then
+        qc3b_open='"qc3b":{'
+        qc3b_part=
+        case $kpm_part in
+            *"$qc3b_open"*)
+                qc3b_rest=${kpm_part#*"$qc3b_open"}
+                qc3b_part=${qc3b_rest%%'}'*}
+                kpm_part=${kpm_part%%"$qc3b_open"*}${qc3b_rest#*'}'}
+                ;;
+        esac
         boost_lease=${kpm_part#*\"lease\":}
         boost_lease=${boost_lease%%[,\}]*}
         boost_reason=${kpm_part#*\"reason\":\"}
         boost_reason=${boost_reason%%\"*}
         [ "$boost_lease" = true ] && boost_state='正在提升' || boost_state='未提升'
         printf '快充提升 %s · %s\n' "$boost_state" "${boost_reason:-—}"
+        if [ -n "$qc3b_part" ]; then
+            qc3b_active=${qc3b_part#*\"active\":}
+            qc3b_active=${qc3b_active%%,*}
+            qc3b_lease=${qc3b_part#*\"lease\":}
+            qc3b_lease=${qc3b_lease%%,*}
+            qc3b_delta=${qc3b_part#*\"delta_mv\":}
+            qc3b_delta=${qc3b_delta%%,*}
+            qc3b_reason=${qc3b_part#*\"reason\":\"}
+            qc3b_reason=${qc3b_reason%%\"*}
+            if [ "$qc3b_active" = true ]; then
+                printf 'QC3 B 升压 已抬高 %s mV · %s\n' "$qc3b_delta" "${qc3b_reason:-—}"
+            elif [ "$qc3b_lease" = true ]; then
+                printf 'QC3 B 升压 待命 · %s\n' "${qc3b_reason:-—}"
+            fi
+        fi
     fi
 else
     printf '%s\n' 'oucd 未运行或无响应。'

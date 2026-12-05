@@ -169,7 +169,7 @@ static void test_clamp_and_info(void)
            "reason 19 fits the reason field");
     EXPECT(OUC_QC3B_R_RE_ANCHORED == 20 && OUC_QC3B_R_RE_ANCHORED <= OUC_QC3B_R_MASK &&
                ouc_qc3b_info(0, 8550, 300, OUC_QC3B_R_RE_ANCHORED) == ((171 << 8) | (12 << 16) | (20L << 24)),
-           "reason 20 (re-anchored) fits the reason field");
+           "reason 20 (0.2.1-0.2.2 re-anchor, reserved) fits the reason field");
     EXPECT(OUC_QC3B_R_RELEASED == 21 && OUC_QC3B_R_RELEASED <= OUC_QC3B_R_MASK &&
                ouc_qc3b_info(400, 8650, 2400, OUC_QC3B_R_RELEASED) == (20 | (173 << 8) | (96 << 16) | (21L << 24)),
            "reason 21 (released) fits the reason field");

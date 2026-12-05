@@ -63,6 +63,12 @@ static int adsp_request(int *t_mv, int request_mv)
     return pulses;
 }
 
+/* T stays inside (record - 200, record] (kpm/ouc-qc3b.h header comment). */
+static int adsp_tracks(int t_mv, int record_mv)
+{
+    return t_mv > record_mv - OUC_QC3B_STEP_MV && t_mv <= record_mv;
+}
+
 static void sim_init(struct sim *m, int cur_mv)
 {
     memset(m, 0, sizeof(*m));
@@ -1032,9 +1038,9 @@ static void test_follow(void)
     sim_round(&m);
     EXPECT(m.v.cur_adp_volt == 8600 && m.set_volt_calls == 1, "down step to 8600");
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && m.s.no_follow == 1 &&
-               m.set_volt_calls == 1,
-           "VBUS still 8790: record back to 8800, no step on top (even with IBUS over)");
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && m.s.no_follow == 0 &&
+               m.s.down_fails == 1 && m.set_volt_calls == 1,
+           "VBUS still 8790: record back to 8800, no step on top (even with IBUS over), no_follow untouched");
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.set_volt_calls == 2 && m.s.down_fails == 1 && !m.s.released,
            "next round steps down again (one down left above its target)");
@@ -1186,149 +1192,168 @@ static void sim_stale(struct sim *m, int cur_mv, int vbus_mv)
     m->r.vbat_mv = 4262;
 }
 
-static void test_reanchor(void)
+/* 0.2.3: a stale high stock record is never moved without a request (0.2.1-0.2.2 re-anchored it, reason 20). */
+static void test_no_reanchor(void)
 {
     struct sim m;
-    struct ouc_qc3b_log g;
-    struct ouc_qc3b_observed o;
+    int i, twenty = 0;
 
     sim_stale(&m, 9000, 8550);
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && m.s.anchor_mv == 8600 &&
-               !m.record_writes,
-           "stale record 9000, VBUS 8550: the first round only notes anchor 8600 (reason 14)");
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8600 && m.s.base_mv == 8600 &&
-               m.s.expect_mv == 8600 && m.record_writes == 1 && !m.set_volt_calls && !ouc_qc3b_active(&m.s, m.now),
-           "second round: cur_adp_volt and base re-anchored to 8600 (reason 20), no step");
-    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(0, 8550, 300, OUC_QC3B_R_RE_ANCHORED),
-           "qc3b-info shows reason 20, delta 0");
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && !m.set_volt_calls,
-           "next round: VBUS within 300 mV of the record, up waits a round");
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && !m.set_volt_calls, "1.4 s after the re-anchor: up waits for 2 s");
-    sim_after(&m, 600);
-    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 1 && m.s.base_mv == 8600,
-           "2 s after the re-anchor: up step to 8800");
-
+    for (i = 0; i < 6; ++i) {
+        sim_after(&m, 700);
+        twenty += m.plan.reason == OUC_QC3B_R_RE_ANCHORED;
+    }
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && m.s.base_mv == 9000 &&
+               !m.record_writes && !m.set_volt_calls && !twenty,
+           "stale record 9000 at vmax 9000, VBUS 8550: holds 14, the record is never moved");
     sim_stale(&m, 9000, 8550);
+    m.lease.limits.vmax_mv = 9500;
     sim_round(&m);
-    sim_after(&m, 700);
-    m.r.vbus_mv = 8200;
-    sim_after(&m, 700);
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8600 && m.record_writes == 1,
-           "at most once per session: VBUS far under the new record stays reason 13");
+    for (i = 0; i < 6; ++i) {
+        sim_after(&m, 700);
+        twenty += m.plan.reason == OUC_QC3B_R_RE_ANCHORED;
+    }
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 9000 && !m.record_writes &&
+               !m.set_volt_calls && !twenty,
+           "same with vmax 9500: VBUS 450 mV under the record, reason 13, no up step, no record move");
+    sim_stale(&m, 9000, 8701);
+    m.lease.limits.vmax_mv = 9500;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9200 && m.last_request_mv == 9200,
+           "VBUS 299 mV under the record: the match rule lets the up step through");
+}
 
-    sim_stale(&m, 9000, 8550);
-    sim_round(&m);
-    m.r.vbus_mv = 8800;
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && !m.record_writes,
-           "one round only: no anchor");
-    m.r.vbus_mv = 8550;
-    sim_after(&m, 700);
-    EXPECT(!m.record_writes, "the count starts over: one round is not enough");
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8600, "two in a row again: anchored");
+/* 0.2.3: an unfollowed short up step onto vmax marks the session at top (14), not no_follow (19). */
+static void test_at_top(void)
+{
+    struct sim m;
+    int i, other = 0;
 
-    sim_stale(&m, 9000, 8550);
+    sim_init(&m, 8820);
+    m.follow = 0;
     sim_round(&m);
-    m.readings_ok = 0;
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000 && m.last_request_mv == 9000,
+           "at top: short step 8820 -> vmax 9000 (180 mV)");
     sim_after(&m, 700);
-    m.readings_ok = 1;
-    sim_after(&m, 700);
-    EXPECT(!m.record_writes && m.v.cur_adp_volt == 9000, "a failed reading between the rounds: no anchor");
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8820 && m.record_writes == 1 &&
+               m.s.at_top && m.s.no_follow == 0,
+           "at top: not followed, record back to 8820, at top, no_follow unchanged");
+    for (i = 0; i < 10; ++i) {
+        sim_after(&m, 700);
+        other += m.plan.reason != OUC_QC3B_R_HOLD_VMAX;
+    }
+    EXPECT(!other && m.set_volt_calls == 1 && m.s.no_follow == 0,
+           "at top: reason 14 every round after, no further up step, never 19");
 
-    sim_stale(&m, 9000, 8450);
-    m.r.vbus_mv = 8550;
+    sim_init(&m, 8820);
     sim_round(&m);
-    m.r.vbus_mv = 8450;
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.record_writes && m.s.anchor_mv == 8400,
-           "anchors differ (8600, then 8400): no anchor");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.s.at_top && m.v.cur_adp_volt == 9000,
+           "at top: a followed short step is not at top (14 from the 100 mV rule)");
+    sim_init(&m, 8400);
+    m.follow = 0;
+    sim_round(&m);
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8400, "8400 twice: anchored to 8400");
+    EXPECT(m.s.no_follow == 1 && !m.s.at_top, "at top: an unfollowed full step still counts into no_follow");
 
-    sim_stale(&m, 9000, 8550);
+    sim_prime(&m, 8400, 8600);
+    m.s.at_top = 1;
     sim_round(&m);
-    m.stock_delta_mv = -200;
-    m.r.vbus_mv = 8350;
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_STOCK_STEPPED && !m.record_writes && m.s.anchor_mv == 0,
-           "stock steps between the rounds: candidate dropped");
-    m.stock_delta_mv = 0;
-    sim_after(&m, 700);
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && !m.record_writes && m.v.cur_adp_volt == 8800,
-           "... and no anchor while the record is stock's step (cur != base)");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls,
+           "at top: holds 14 before every other check, room or not");
+    sim_prime(&m, 8400, 8600);
+    m.s.at_top = 1;
+    m.r.ibus_ma = 1600;
+    m.r.vbat_mv = 4400;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX, "at top: 14 even with IBUS and VBAT holds");
+    sim_prime(&m, 8400, 8800);
+    m.s.at_top = 1;
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "at top: down steps still work");
+    sim_prime(&m, 8400, 8600);
+    m.s.at_top = 1;
+    sim_after(&m, 10001);
+    EXPECT(!m.s.at_top && m.plan.reason == OUC_QC3B_R_UP, "at top: a session reset clears it");
+}
 
-    sim_stale(&m, 9000, 8550);
-    sim_round(&m);
-    m.now += MS(700);
-    ouc_qc3b_observe(&m.v, 9000, 0, m.now, &o);
-    ouc_qc3b_gate(&m.s, &o, &m.lease, &m.plan);
-    ouc_qc3b_decide(&m.s, &o, &m.lease, &m.r, 1, &m.plan);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.plan.record_mv == 8600 && !m.plan.target_mv,
-           "decide asks for the anchor record, no step");
-    m.plan.record_mv = 0; /* the kernel found the field moved and did not write */
-    ouc_qc3b_finish(&m.s, &o, &m.plan, 0, &m.r, 1);
-    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && m.s.reason == OUC_QC3B_R_READ_FAILED && m.s.base_mv == 9000 &&
-               m.s.expect_mv == 9000 && !m.s.anchored && !m.s.last_step_ns,
-           "record not written: reason 7, base and record unchanged");
-
-    sim_stale(&m, 9000, 8550);
-    sim_round(&m);
-    m.v.cur_adp_volt = 9200; /* stock reopened the path between calls: new session */
-    sim_after(&m, 700);
-    EXPECT(m.s.base_mv == 9200 && !m.record_writes && m.s.anchor_mv == 8600,
-           "stock rewrites the record between calls: session reset, the count starts over");
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 8600 && m.s.base_mv == 8600,
-           "... and anchors in the new session");
+/* 0.2.3: only up steps count into no_follow. */
+static void test_no_follow_up_only(void)
+{
+    struct sim m;
 
     sim_prime(&m, 8400, 8800);
-    m.r.vbus_mv = 8450;
+    m.follow = 0;
+    m.r.vbus_mv = 8790;
+    m.r.ibus_ma = 2401;
     sim_round(&m);
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && !m.record_writes,
-           "raised session: never re-anchors");
-    sim_prime(&m, 9000, 9000);
-    m.s.last_step_ns = T0 - MS(5000);
-    m.r.vbus_mv = 8550;
-    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && m.s.no_follow == 0 &&
+               m.s.down_fails == 1,
+           "unfollowed down: rolled back, down_fails 1, no_follow 0");
+    m.r.ibus_ma = 1000;
     sim_after(&m, 700);
-    EXPECT(m.v.cur_adp_volt == 9000 && !m.record_writes, "at base after a step of ours: never re-anchors");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000, "then a full up step");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && m.s.no_follow == 1 &&
+               m.s.down_fails == 1,
+           "unfollowed up after an unfollowed down: no_follow 1, not 2");
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.s.no_follow == 1, "... so up tries again (0.2.2 rules: 19)");
 
-    sim_init(&m, 8600);
-    m.r.vbus_mv = 8900;
+    sim_prime(&m, 8400, 8800);
+    m.s.no_follow = 1;
+    m.r.ibus_ma = 2401;
     sim_round(&m);
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8600 && !m.record_writes,
-           "VBUS above the record: never re-anchors (reason 13)");
+    EXPECT(m.s.no_follow == 1 && m.s.down_fails == 0 && m.v.cur_adp_volt == 8600,
+           "a followed down does not clear no_follow");
+}
 
-    sim_stale(&m, 9000, 8550);
-    m.lease.active = 0;
-    sim_round(&m);
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && !m.record_writes, "no lease: never re-anchors");
+/* ADSP model walks from a stock record to vmax 9500: 14 at the top, never a permanent 19. */
+static void test_adsp_walk(void)
+{
+    static const struct {
+        int base, t, top, t_top, calls, at_top;
+        const char *what;
+    } cases[] = {
+        /* field run 3: 9432 -> 9500 is 68 mV, under the 100 mV minimum: never attempted */
+        { 8432, 8400, 9432, 9400, 5, 0, "walk 8432 (T 8400): up to 9432, then 14 without a short step" },
+        /* 9400 -> 9500 requested from T 9368: no pulse, at top */
+        { 8400, 8368, 9400, 9368, 6, 1, "walk 8400 (T 8368): short step 9500 sends no pulse, at top, 14" },
+        /* 9400 -> 9500 requested from T 9250: one pulse, T 9450 */
+        { 8400, 8250, 9500, 9450, 6, 0, "walk 8400 (T 8250): short step 9500 pulses, T 9450, 14 at vmax" },
+    };
+    struct sim m;
+    unsigned int c;
+    int i;
 
-    sim_stale(&m, 5400, 4800);
-    sim_round(&m);
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RE_ANCHORED && m.v.cur_adp_volt == 5000 && m.s.base_mv == 5000,
-           "grid floor: VBUS 4800 under record 5400 anchors at 5000");
-    EXPECT(ouc_qc3b_grid(8550, 9000, OUC_QC3B_ADP_MIN_MV) == 8600 && ouc_qc3b_grid(8500, 9000, 5000) == 8400 &&
-               ouc_qc3b_grid(8700, 9000, 5000) == 8600 && ouc_qc3b_grid(4100, 5400, 5000) == 5000,
-           "anchor grid: through cur, nearest VBUS, ties down, never below 5000");
+    for (c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        int nineteen = 0;
 
-    sim_init(&m, 9000);
-    ouc_qc3b_observe(&m.v, 9000, 0, T0, &o);
-    ouc_qc3b_log_init(&g);
-    ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_HOLD_VMAX, 1);
-    o.now_ns = T0 + MS(700);
-    EXPECT(ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_RE_ANCHORED, 1), "log: a re-anchor prints even within 2 s");
+        sim_init(&m, cases[c].base);
+        m.adsp = 1;
+        m.adsp_mv = cases[c].t;
+        m.lease.limits.vmax_mv = 9500;
+        m.lease.limits.pmax_mw = 22000;
+        m.r.vbus_mv = cases[c].t + 68; /* VBUS reads T + 68 as on device */
+        m.r.ibus_ma = 500;
+        m.ibus_per_step_ma = 100;
+        sim_round(&m);
+        for (i = 0; i < 40; ++i) {
+            sim_after(&m, 700);
+            nineteen += m.plan.reason == OUC_QC3B_R_HOLD_NO_FOLLOW;
+        }
+        EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !nineteen && m.s.no_follow == 0 &&
+                   m.v.cur_adp_volt == cases[c].top && m.adsp_mv == cases[c].t_top && m.adsp_mv <= 9500 &&
+                   m.set_volt_calls == cases[c].calls && m.s.at_top == cases[c].at_top &&
+                   adsp_tracks(m.adsp_mv, m.v.cur_adp_volt),
+               cases[c].what);
+    }
 }
 
 static void test_hard_caps(void)
@@ -1402,12 +1427,6 @@ static void test_hard_caps(void)
     EXPECT(!ouc_qc3b_request_safe(8400, 8800, 8800, 9500) && !ouc_qc3b_request_safe(9300, 9500, 9500, 9000) &&
                !ouc_qc3b_request_safe(8400, 8400, 8400, 9000) && !ouc_qc3b_request_safe(8800, 8400, 8201, 9000),
            "request check: refuses whatever the target check refuses");
-}
-
-/* T stays inside (record - 200, record] (kpm/ouc-qc3b.h header comment). */
-static int adsp_tracks(int t_mv, int record_mv)
-{
-    return t_mv > record_mv - OUC_QC3B_STEP_MV && t_mv <= record_mv;
 }
 
 /* The ADSP truncation model against the requests ouc_qc3b_request() makes. */
@@ -1544,9 +1563,11 @@ static void test_adsp_sim(void)
     sim_after(&m, 1400);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.adsp_mv == 9310 && m.v.cur_adp_volt == 9500, "adsp: T 9310, no pulse");
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 9326 && m.s.no_follow == 1 &&
-               m.s.down_fails == 0 && adsp_tracks(m.adsp_mv, m.v.cur_adp_volt),
-           "adsp: not followed, record back to 9326, which T tracks; up no-follow does not count for release");
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 9326 && m.s.no_follow == 0 &&
+               m.s.at_top && m.s.down_fails == 0 && adsp_tracks(m.adsp_mv, m.v.cur_adp_volt),
+           "adsp: short step not followed, record back to 9326 (T tracks it), at top, no_follow untouched");
+    sim_after(&m, 2100);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.set_volt_calls == 3, "adsp: at top holds 14, no retry");
 }
 
 /* 0.2.3: two down steps in a row left above their target release the session. */
@@ -1656,7 +1677,7 @@ static void test_release(void)
     sim_round(&m);
     m.r.vbus_mv = 8560;
     sim_after(&m, 700);
-    EXPECT(m.s.no_follow == 1 && m.s.down_fails == 0 && m.v.cur_adp_volt == 8600 &&
+    EXPECT(m.s.no_follow == 0 && m.s.down_fails == 0 && m.v.cur_adp_volt == 8600 &&
                m.plan.reason == OUC_QC3B_R_INTERVAL,
            "count: VBUS 90 mV lower, at the target grid value: no rollback, no count");
 }
@@ -1741,12 +1762,15 @@ int main(void)
     test_follow();
     test_hold_reasons();
     test_diag_log();
-    test_reanchor();
+    test_no_reanchor();
+    test_at_top();
+    test_no_follow_up_only();
     test_hard_caps();
     test_adsp_model();
     test_adsp_sim();
     test_release();
     test_up_margins();
+    test_adsp_walk();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");
     return failures != 0;

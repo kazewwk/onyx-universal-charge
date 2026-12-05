@@ -113,13 +113,14 @@ enum {
      * order; since 0.2.2 also a down limit (in brackets) while not raised,
      * where there is nothing to step down
      */
-    OUC_QC3B_R_HOLD_VMAX = 14,     /* under 100 mV from cur_adp_volt to vmax (cur > vmax, VBUS > vmax + 200) */
+    /* under 100 mV from cur_adp_volt to vmax, or a short step onto vmax not followed (cur > vmax, VBUS > vmax + 200) */
+    OUC_QC3B_R_HOLD_VMAX = 14,
     OUC_QC3B_R_HOLD_IBUS = 15,     /* IBUS + gain > IBUS cap, 0.2.2: cap + 50 (IBUS > cap + 100) */
     OUC_QC3B_R_HOLD_POWER = 16,    /* (VBUS + 200) x (IBUS + gain) > pmax - 500 mW (VBUS x IBUS > pmax) */
     OUC_QC3B_R_HOLD_IBAT = 17,     /* IBAT + 2 gain >= IBAT cap: DT, div2_single vote, temp_max_cur (IBAT > cap) */
     OUC_QC3B_R_HOLD_VBAT = 18,     /* VBAT >= fv - delta_fv - 80 (VBAT >= fv - delta_fv - 30) */
-    OUC_QC3B_R_HOLD_NO_FOLLOW = 19, /* two steps in a row VBUS did not follow */
-    OUC_QC3B_R_RE_ANCHORED = 20,   /* stale high cur_adp_volt re-anchored to the measured VBUS, no step */
+    OUC_QC3B_R_HOLD_NO_FOLLOW = 19, /* two full up steps in a row VBUS did not follow */
+    OUC_QC3B_R_RE_ANCHORED = 20,   /* 0.2.1-0.2.2 only, no longer emitted (stale record re-anchored to VBUS) */
     OUC_QC3B_R_RELEASED = 21,      /* two down steps in a row VBUS did not follow: no more steps this session */
     OUC_QC3B_R_MASK = 0x3f,
 };

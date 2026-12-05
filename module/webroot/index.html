@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>OUC 智能温控</title>
+  <title>OUC 充电优化</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -24,7 +24,7 @@
 
 <header class="top">
   <div class="top-row">
-    <div class="brand"><svg><use href="#i-bolt"/></svg>OUC 智能温控 <small id="version"></small></div>
+    <div class="brand"><svg><use href="#i-bolt"/></svg>OUC 充电优化 <small id="version"></small></div>
     <span id="conn" class="chip conn">连接中…</span>
   </div>
   <nav class="tabs" role="tablist" aria-label="页面">
@@ -204,24 +204,41 @@
 
     <div class="card">
       <h2>第三方快充提升</h2>
-      <p class="sub">PD 固定档、QC2、QC3 A 类走 Buck 通路：把原厂默认电流抬到下面的上限（不超过硬件额定），温控照常在它下方调节。小米快充和 PPS 走原厂电荷泵策略，不受这里影响。</p>
+      <p class="sub">把第三方充电器的电流提到协议允许的上限：不超过充电器声明的能力和硬件额定，温控照常在它下方调节。小米快充和 PPS 原厂已是满额，不受这里影响。</p>
       <div class="row" style="padding:6px 0">
         <div class="grow"><div class="title">启用</div><div class="desc" id="boost-desc">—</div></div>
         <label class="switch"><input type="checkbox" data-key="boost.enabled"><span></span></label>
       </div>
+
+      <div class="group-title">Buck 通路 · 电压由协议固定</div>
       <div class="row" style="padding:6px 0">
-        <div class="grow"><div class="title">PD 固定档</div><div class="desc">第三方 PD 充电器的 9 V 档</div></div>
+        <div class="grow"><div class="title">PD 固定档</div><div class="desc">只用 9 V 档。12 V 及以上会触发本机 10 V 电感保护和 14 V 输入过压，不提供</div></div>
         <label class="switch"><input type="checkbox" data-key="boost.pd"><span></span></label>
       </div>
       <div class="row" style="padding:6px 0">
-        <div class="grow"><div class="title">QC2</div></div>
+        <div class="grow"><div class="title">QC2</div><div class="desc">9 V，18 W 级</div></div>
         <label class="switch"><input type="checkbox" data-key="boost.qc2"><span></span></label>
       </div>
       <div class="row" style="padding:6px 0">
-        <div class="grow"><div class="title">QC3 A 类</div><div class="desc">QC3 B 类走电荷泵，不在此列</div></div>
+        <div class="grow"><div class="title">QC3 A 类</div><div class="desc">9 V，18 W 级</div></div>
         <label class="switch"><input type="checkbox" data-key="boost.qc3"><span></span></label>
       </div>
       <div id="boost-fields"></div>
+
+      <div id="qc3b-block" hidden>
+        <div class="group-title">电荷泵通路 · QC3 B 类升压</div>
+        <div class="row" style="padding:6px 0">
+          <div class="grow"><div class="title">QC3 B 类升压</div><div class="desc">原厂往上调电压不生效时，由内核补丁每 2 秒升 200 mV，直到充电器电流或功率到上限；离开条件时退回原电压</div></div>
+          <label class="switch"><input type="checkbox" data-key="boost.qc3b"><span></span></label>
+        </div>
+        <div class="field">
+          <div class="field-head"><label>电压上限</label><output class="num" id="qc3b-vout">—</output></div>
+          <div class="seg" id="qc3b-vseg" role="radiogroup" aria-label="QC3 B 类电压上限"></div>
+          <div class="hint">电压越高，满电流维持得越久（电荷泵 2:1 需要 VBUS 高于两倍电池电压）。9.5 V 是原厂设计上限；功率始终不超过 20 W。</div>
+        </div>
+        <div id="qc3b-fields"></div>
+        <div class="live" id="qc3b-live">—</div>
+      </div>
     </div>
 
     <div class="card danger-zone">

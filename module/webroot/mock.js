@@ -10,7 +10,7 @@
     hard: { batt: [40, 46], skin: [40, 46], conn: [42, 52], chg: [45, 60] },
     soc_taper: { start: [70, 100], delta_c: [0, 5] },
     bypass: { soc_min: [10, 80] },
-    boost: { pd_in_ma: [500, 2000], pd_chg_ma: [500, 3600], qc2_in_ma: [500, 1600], qc2_chg_ma: [500, 3600], qc3_in_ma: [500, 2000] },
+    boost: { pd_in_ma: [500, 3000], pd_chg_ma: [500, 4000], qc2_in_ma: [500, 2000], qc2_chg_ma: [500, 4000], qc3_in_ma: [500, 2000], qc3b_vmax_mv: [8500, 9000, 9500], qc3b_ibus_ma: [1000, 2500] },
   };
   const DEFAULTS = {
     v: 3,
@@ -26,9 +26,10 @@
     game_apps: ["com.miHoYo.Yuanshen", "com.tencent.tmgp.sgame", "com.tencent.ig"],
     cooler: "auto",
     bypass: { enabled: false, only_game: true, soc_min: 20 },
-    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 2000, pd_chg_ma: 3600, qc2_in_ma: 1600, qc2_chg_ma: 3600, qc3_in_ma: 2000 },
+    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 3000, pd_chg_ma: 4000, qc2_in_ma: 1800, qc2_chg_ma: 4000, qc3_in_ma: 2000, qc3b: true, qc3b_vmax_mv: 9000, qc3b_ibus_ma: 2300 },
   };
   const config = JSON.parse(JSON.stringify(DEFAULTS));
+  const QC3B = /[?&]qc3b(&|$)/.test(location.search);
   const LABEL = { batt: "电池", conn: "USB 接口", chg: "充电芯片", skin: "机身" };
 
   // Illustrative stock curve (skin temp -> max battery current), demo only.
@@ -183,7 +184,8 @@
       bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
       guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
       overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
-      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: true, lease: false, values: null, reason: "小米 MiPPS：原厂电荷泵策略，OUC 不提升" },
+      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: true, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
+        qc3b: QC3B && config.boost.qc3b ? { lease: true, active: true, delta_mv: 600, vbus_mv: 9080, ibus_ma: 2280, reason: "已到充电器电流上限，保持" } : { lease: false, active: false, delta_mv: 0, vbus_mv: 0, ibus_ma: 0, reason: QC3B ? "QC3 B 类升压已关闭" : "非 QC3 B 类充电器" } },
       events_seq: s.seq,
     };
   }
@@ -201,7 +203,9 @@
     else if (typeof cur === "number") { v = Number(raw); if (!Number.isFinite(v)) return path + " 不是数字"; }
     else v = raw;
     const range = keys[0] === "profiles" ? LIMITS.profiles[k] : (LIMITS[keys[0]] || {})[k];
-    if (range && (v < range[0] || v > range[1])) return `${path} 超出允许范围 ${range[0]}–${range[1]}`;
+    // Two numbers are a range; a longer list (QC3 B voltage tiers) is the set of allowed values.
+    if (range && range.length > 2 && !range.includes(v)) return `${path} 只能是 ${range.join(" / ")}`;
+    if (range && range.length === 2 && (v < range[0] || v > range[1])) return `${path} 超出允许范围 ${range[0]}–${range[1]}`;
     o[k] = v;
     return null;
   }

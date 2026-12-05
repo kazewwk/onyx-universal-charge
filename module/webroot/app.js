@@ -459,11 +459,15 @@ const PROFILE_FIELDS = [
 ];
 
 const BOOST_FIELDS = [
-  { k: "pd_in_ma", label: "PD 输入电流上限", hint: "9 V 下 2 A 约 18 W。不会超过充电器声明的档位电流。" },
-  { k: "pd_chg_ma", label: "PD 电池电流上限" },
-  { k: "qc2_in_ma", label: "QC2 输入电流上限" },
+  { k: "pd_in_ma", label: "PD 输入电流上限", hint: "9 V 下 3 A 约 27 W。原厂取它和充电器声明的档位电流中较小的一个，不会超过充电器能力。" },
+  { k: "pd_chg_ma", label: "PD 电池电流上限", hint: "Buck 通路的电池电流，原厂 Buck 上限 4 A。" },
+  { k: "qc2_in_ma", label: "QC2 输入电流上限", hint: "充电器撑不住会塌压；60 秒内 4 次低于 7.6 V，本次插入自动停止提升。" },
   { k: "qc2_chg_ma", label: "QC2 电池电流上限" },
-  { k: "qc3_in_ma", label: "QC3 A 类输入电流上限", hint: "QC3 A 类的电池电流原厂已是 Buck 上限 3.6 A。" },
+  { k: "qc3_in_ma", label: "QC3 A 类输入电流上限" },
+];
+
+const QC3B_FIELDS = [
+  { k: "qc3b_ibus_ma", label: "充电器电流上限", hint: "充电器一侧的电流（电池侧约为两倍）。超过充电器额定会塌压，自动停止升压；不确定时保持 2.3 A。" },
 ];
 
 function slider(path, def) {
@@ -524,6 +528,7 @@ function renderPolicy() {
       if (L.boost[f.k]) xf.appendChild(slider(`boost.${f.k}`, Object.assign({ unit: "A", step: 100, scale: 1000, range: L.boost[f.k] }, f)));
     }
   }
+  renderQc3b();
   for (const box of document.querySelectorAll("#view-policy input[type=checkbox][data-key]")) box.checked = !!getPath(d, box.dataset.key);
 
   renderApps();
@@ -645,6 +650,52 @@ function paintBoost(s) {
   else if (k && k.lease) text = k.reason || "正在提升";
   else if (k) text = k.reason || "未提升";
   setText("boost-desc", text);
+  paintQc3b(k);
+}
+
+// QC3 B voltage tiers come from limits.boost.qc3b_vmax_mv (a list); the block
+// stays hidden against an oucd that doesn't report them.
+function renderQc3b() {
+  const L = app.limits, d = app.draft;
+  const tiers = L && L.boost && L.boost.qc3b_vmax_mv;
+  const block = $("qc3b-block");
+  block.hidden = !(Array.isArray(tiers) && tiers.length && d.boost && "qc3b_vmax_mv" in d.boost);
+  if (block.hidden) return;
+
+  const seg = $("qc3b-vseg");
+  const cur = d.boost.qc3b_vmax_mv, saved = app.cfg.boost && app.cfg.boost.qc3b_vmax_mv;
+  seg.textContent = "";
+  for (const mv of tiers) {
+    const b = el("button", mv === cur ? "on" : "", (mv / 1000).toFixed(1) + " V");
+    b.type = "button";
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(mv === cur));
+    b.addEventListener("click", () => { d.boost.qc3b_vmax_mv = mv; renderQc3b(); updateSaveBar(); });
+    seg.appendChild(b);
+  }
+  const out = $("qc3b-vout");
+  out.textContent = (cur / 1000).toFixed(1) + " V";
+  out.classList.toggle("changed", cur !== saved);
+
+  const qf = $("qc3b-fields");
+  qf.textContent = "";
+  for (const f of QC3B_FIELDS) {
+    if (L.boost[f.k]) qf.appendChild(slider(`boost.${f.k}`, Object.assign({ unit: "A", step: 100, scale: 1000, range: L.boost[f.k] }, f)));
+  }
+  paintQc3b(app.status && app.status.kpm);
+}
+
+function paintQc3b(k) {
+  const live = $("qc3b-live");
+  const q = k && k.qc3b;
+  if (!q) { live.textContent = "仅在插入 QC3 B 类充电器时工作"; live.classList.remove("on"); return; }
+  const parts = [];
+  if (q.active) parts.push("已抬高 +" + (q.delta_mv || 0) + " mV");
+  if (Number.isFinite(q.vbus_mv) && q.vbus_mv > 0) parts.push("VBUS " + (q.vbus_mv / 1000).toFixed(2) + " V");
+  if (Number.isFinite(q.ibus_ma) && q.ibus_ma > 0) parts.push("IBUS " + (q.ibus_ma / 1000).toFixed(2) + " A");
+  parts.push(q.reason || (q.lease ? "升压待命" : "未升压"));
+  live.textContent = parts.join(" · ");
+  live.classList.toggle("on", !!(q.lease || q.active));
 }
 
 /* ---------- log ---------- */

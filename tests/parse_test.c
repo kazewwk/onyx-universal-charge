@@ -160,11 +160,38 @@ static void test_clamp_and_info(void)
            "reason codes match docs/13_kpm_v2.md");
 }
 
+/* ouc_control() runs ouc_supported(ouc_parse(...), qc_hooked); a kind of OUC_INVALID returns -EINVAL. */
+static enum ouc_command_kind control_kind(const char *s, int qc3b_hooked)
+{
+    struct ouc_request r;
+
+    return ouc_supported(parse(s, &r), qc3b_hooked);
+}
+
+static void test_without_qc3b_hook(void)
+{
+    EXPECT(control_kind("qc3b 8000 9000 2300 20000", 0) == OUC_INVALID, "no QC3 B hook: qc3b lease is -EINVAL");
+    EXPECT(control_kind("qc3b off", 0) == OUC_INVALID, "no QC3 B hook: qc3b off is -EINVAL");
+    EXPECT(control_kind("qc3b-info", 0) == OUC_INVALID, "no QC3 B hook: qc3b-info is -EINVAL");
+    EXPECT(control_kind("off", 0) == OUC_OFF, "no QC3 B hook: off still clears both leases (0)");
+    EXPECT(control_kind("lease 8000 7 3000 4000 2000 4000 2000", 0) == OUC_LEASE, "no QC3 B hook: lease unaffected");
+    EXPECT(control_kind("status", 0) == OUC_STATUS && control_kind("skips", 0) == OUC_SKIPS,
+           "no QC3 B hook: status and skips unaffected");
+    EXPECT(control_kind("qc3b 8000 9999 2300 20000", 0) == OUC_INVALID, "no QC3 B hook: invalid stays invalid");
+
+    EXPECT(control_kind("qc3b 8000 9000 2300 20000", 1) == OUC_QC3B, "with the hook: qc3b lease accepted");
+    EXPECT(control_kind("qc3b off", 1) == OUC_QC3B_OFF, "with the hook: qc3b off accepted");
+    EXPECT(control_kind("qc3b-info", 1) == OUC_QC3B_INFO, "with the hook: qc3b-info accepted");
+    EXPECT(control_kind("off", 1) == OUC_OFF && control_kind("bogus", 1) == OUC_INVALID,
+           "with the hook: off accepted, garbage rejected");
+}
+
 int main(void)
 {
     test_lease();
     test_qc3b();
     test_clamp_and_info();
+    test_without_qc3b_hook();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");
     return failures != 0;

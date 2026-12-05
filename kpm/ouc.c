@@ -503,7 +503,8 @@ static long ouc_qc3b_status(void)
 static long ouc_control(const char *args, char __user *out_msg, int outlen)
 {
     struct ouc_request request;
-    enum ouc_command_kind kind = ouc_parse(args, &request);
+    /* qc_hooked is final once init returns, before any control call. */
+    enum ouc_command_kind kind = ouc_supported(ouc_parse(args, &request), qc_hooked);
     unsigned long flags;
     long result = 0;
 
@@ -532,7 +533,6 @@ static long ouc_control(const char *args, char __user *out_msg, int outlen)
     } else if (kind == OUC_QC3B_OFF) {
         qc3b_deadline_ns = 0;
     } else if (kind == OUC_QC3B) {
-        /* Without the regulation hook this lease is accepted but has no effect (qc3b-info stays 0). */
         qc3b_limits = ouc_qc3b_clamp(request.qc3b);
         qc3b_deadline_ns = mono_ns() + request.ttl_ms * NS_PER_MS;
     } else if (!request.limits.mask) {

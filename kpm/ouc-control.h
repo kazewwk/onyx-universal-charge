@@ -17,6 +17,10 @@
  *            delta (cur - base) / 20 mV, 8..15 last VBUS / 50 mV, 16..23 last
  *            IBUS / 25 mA, 24..29 reason of the last decision (OUC_QC3B_R_*)
  *
+ * Without the QC3 B regulation hook (symbols missing or hook failed), the
+ * three qc3b commands return -EINVAL, which oucd reads as "patch does not
+ * support QC3 B" (see ouc_supported()); `off` still answers 0.
+ *
  * SukiSU's ksud passes no output buffer to KPM_CTL0, so every answer is the
  * return value. Values are checked here and clamped again in the kernel;
  * userspace can only lower them.
@@ -261,6 +265,17 @@ static inline enum ouc_command_kind ouc_parse(const char *input, struct ouc_requ
     request->limits.qc2_chg = ouc_clamp(values[5], OUC_MIN_MA, OUC_CHG_MAX);
     request->limits.qc3_in = ouc_clamp(values[6], OUC_MIN_MA, OUC_QC3_IN_MAX);
     return OUC_LEASE;
+}
+
+static inline int ouc_is_qc3b_command(enum ouc_command_kind kind)
+{
+    return kind == OUC_QC3B || kind == OUC_QC3B_OFF || kind == OUC_QC3B_INFO;
+}
+
+/* qc3b commands are invalid (-EINVAL) when the KPM has no QC3 B hook; everything else is unaffected. */
+static inline enum ouc_command_kind ouc_supported(enum ouc_command_kind kind, int qc3b_hooked)
+{
+    return !qc3b_hooked && ouc_is_qc3b_command(kind) ? OUC_INVALID : kind;
 }
 
 #endif

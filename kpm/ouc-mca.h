@@ -266,6 +266,8 @@ _Static_assert(OUC_MCA_OFF(proc_data.cur_adp_volt) == 1508, "proc_data.cur_adp_v
 _Static_assert(OUC_MCA_OFF(proc_data.min_adp_volt) == 1516, "proc_data.min_adp_volt");
 _Static_assert(OUC_MCA_OFF(proc_data.max_adp_curr) == 1524, "proc_data.max_adp_curr");
 _Static_assert(OUC_MCA_OFF(proc_data.ratio) == 1540, "proc_data.ratio");
+/* M3: an int between the witnessed ratio (1540) and thermal_cur pointer (1712), only ints in between */
+_Static_assert(OUC_MCA_OFF(proc_data.temp_max_cur[0]) == 1584, "proc_data.temp_max_cur[FG_IC_MASTER]");
 _Static_assert(OUC_MCA_OFF(proc_data.thermal_cur) == 1712, "proc_data.thermal_cur");
 _Static_assert(OUC_MCA_OFF(proc_data.adp_info) == 1824, "proc_data.adp_info");
 _Static_assert(OUC_MCA_OFF(proc_data.stop_charging) == 2165, "proc_data.stop_charging");
@@ -301,6 +303,7 @@ struct ouc_mca_view {
     int stop_charging;
     int fv_mv;
     int delta_fv_mv;
+    int temp_max_cur;               /* proc_data.temp_max_cur[FG_IC_MASTER], temperature zone IBAT cap */
 };
 
 static inline int ouc_mca_dt_ok(const struct ouc_mca_view *v)

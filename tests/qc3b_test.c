@@ -6,7 +6,8 @@
  * A small simulator plays the KPM hook (kpm/ouc.c qc3b_run) against a fake
  * driver and adapter: one sim_round() is one stock regulation call. With
  * `adsp` set, VBUS follows the pulses of the ADSP truncation model for the
- * set_volt request instead of the target.
+ * set_volt request instead of the target. The plug state (safe exit) and the
+ * monitor's total_err count after a failed round are simulated too.
  */
 #include <stdio.h>
 #include <string.h>
@@ -31,7 +32,9 @@ static int failures;
 
 struct sim {
     struct ouc_qc3b_session s;
+    struct ouc_qc3b_plug g;
     struct ouc_qc3b_lease lease;
+    unsigned long long lease_until; /* nonzero: the lease is active before this time (TTL) */
     struct ouc_mca_view v;          /* fake driver state */
     struct ouc_qc3b_readings r;     /* what the getters return now */
     struct ouc_qc3b_plan plan;      /* last round */
@@ -48,6 +51,9 @@ struct sim {
     int adsp;                       /* VBUS moves by the ADSP pulses for the request, not by the target */
     int adsp_mv;                    /* ... the ADSP's tracked voltage T */
     int last_request_mv;            /* value of the last set_volt call */
+    int ret;                        /* what the regulation round returned to the monitor */
+    int trigger;                    /* safe exit trigger of the last round, OUC_QC3B_TRIG_NONE: none */
+    int exits;                      /* safe exits fired */
 };
 
 /*
@@ -73,6 +79,7 @@ static void sim_init(struct sim *m, int cur_mv)
 {
     memset(m, 0, sizeof(*m));
     ouc_qc3b_init(&m->s);
+    ouc_qc3b_plug_init(&m->g);
     m->lease.active = 1;
     m->lease.limits.vmax_mv = 9000;
     m->lease.limits.ibus_ma = 2300;
@@ -101,6 +108,7 @@ static void sim_init(struct sim *m, int cur_mv)
     m->r.vbat_mv = 4000;
     m->r.ibat_ma = 1900;
     m->r.ibat_vote_ma = 0;
+    m->r.soc_pct = 50;
     m->readings_ok = 1;
     m->set_volt_ok = 1;
     m->follow = 1;
@@ -115,16 +123,37 @@ static void sim_round(struct sim *m)
     struct ouc_qc3b_readings got = m->r;
     int before = m->v.cur_adp_volt;
     int stepped = 0, readings_ok = 0;
-    unsigned int vmax = m->lease.active ? m->lease.limits.vmax_mv : 0;
+    unsigned int vmax;
 
+    if (m->lease_until)
+        m->lease.active = m->now < m->lease_until;
+    vmax = m->lease.active ? m->lease.limits.vmax_mv : 0;
     m->v.cur_adp_volt += m->stock_delta_mv;
     m->readings_taken = 0;
+    m->ret = m->stock_ret;
     ouc_qc3b_observe(&m->v, before, m->stock_ret, m->now, &o);
+    ouc_qc3b_plug_observe(&m->g, &o);
     ouc_qc3b_gate(&m->s, &o, &m->lease, &m->plan);
-    if (m->plan.need_readings) {
+    if (m->plan.need_readings || ouc_qc3b_plug_wants_readings(&m->g, &o)) {
         readings_ok = m->readings_ok;
         m->readings_taken = 1;
+    }
+    if (m->plan.need_readings)
         ouc_qc3b_decide(&m->s, &o, &m->lease, &got, readings_ok, &m->plan);
+    m->trigger = ouc_qc3b_safe_check(&m->g, &o, &m->lease, &got, readings_ok);
+    if (m->trigger) {
+        int err_set = 0;
+
+        ouc_qc3b_safe_plan(&m->plan);
+        if (o.witness_ok) {
+            if (m->v.total_err <= OUC_MCA_QC_MAX_ERR_COUNT)
+                m->v.total_err = OUC_MCA_QC_MAX_ERR_COUNT + 1;
+            err_set = 1;
+        }
+        ouc_qc3b_safe_fire(&m->g, m->trigger, err_set);
+        if (!m->stock_ret)
+            m->ret = OUC_QC3B_SAFE_RET;
+        ++m->exits;
     }
     if (m->plan.record_mv) {
         if (ouc_qc3b_record_safe(o.cur_mv, m->plan.record_mv) && m->v.cur_adp_volt == o.cur_mv) {
@@ -152,6 +181,9 @@ static void sim_round(struct sim *m)
         }
     }
     ouc_qc3b_finish(&m->s, &o, &m->plan, stepped, &got, readings_ok);
+    ouc_qc3b_plug_finish(&m->g, &o, &m->plan, stepped);
+    if (m->ret)
+        ++m->v.total_err; /* the monitor counts a failed regulation round (Q:3452-3453) */
 }
 
 static void sim_after(struct sim *m, unsigned int ms)
@@ -187,6 +219,11 @@ static void test_layout(void)
                OUC_MCA_OFF(proc_data.temp_max_cur[0]) > OUC_MCA_OFF(proc_data.ratio) &&
                OUC_MCA_OFF(proc_data.temp_max_cur[0]) < OUC_MCA_OFF(proc_data.thermal_cur),
            "temp_max_cur sits between the witnessed ratio and thermal_cur");
+    EXPECT(OUC_MCA_OFF(proc_data.total_err) == 1448 &&
+               OUC_MCA_OFF(proc_data.total_err) > OUC_MCA_OFF(proc_data.adp_type) &&
+               OUC_MCA_OFF(proc_data.total_err) < OUC_MCA_OFF(proc_data.cur_protocol) &&
+               OUC_MCA_QC_MAX_ERR_COUNT == 10,
+           "total_err sits between adp_type and the witnessed cur_protocol; stock gives up above 10");
     m.v.dt[OUC_MCA_DT_QC3_IBUS] = 2000;
     EXPECT(!ouc_mca_dt_ok(&m.v), "one DT value off fails the signature");
     sim_init(&m, 8400);
@@ -370,18 +407,19 @@ static void test_up_sequence(void)
 
     sim_init(&m, 8400);
     m.lease.limits.pmax_mw = 22000;
+    m.r.ibus_ma = 500;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8600 && m.s.base_mv == 8400 &&
                m.set_volt_calls == 1 && m.s.expect_mv == 8600 && m.s.verify && m.s.step_from_mv == 8400 &&
-               m.s.step_to_mv == 8600 && m.s.vbus_at_step_mv == 8300 && m.s.ibus_at_step_ma == 1000,
+               m.s.step_to_mv == 8600 && m.s.vbus_at_step_mv == 8300 && m.s.ibus_at_step_ma == 500,
            "first leased call: base 8400, one 200 mV step to 8600, check pending");
     EXPECT(m.plan.request_mv == 8600 && m.last_request_mv == 8600, "an up step requests its target");
     EXPECT(ouc_qc3b_active(&m.s, m.now), "status ACTIVE once above base");
-    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8300, 1000, OUC_QC3B_R_UP), "qc3b-info after the step");
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8300, 500, OUC_QC3B_R_UP), "qc3b-info after the step");
 
     sim_after(&m, 700);
-    EXPECT(m.readings_taken && !m.s.verify && m.s.no_follow == 0 && m.s.gain_ma == 400,
-           "the very next round reads: VBUS +200 followed, IBUS +400 is the gain");
+    EXPECT(m.readings_taken && !m.s.verify && m.s.no_follow == 0 && m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA,
+           "the very next round reads: VBUS +200 followed, IBUS +400 is the gain, at least 900");
     EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.set_volt_calls == 1, "... but no step in that round (reason 6)");
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.readings_taken && m.set_volt_calls == 1,
@@ -393,10 +431,10 @@ static void test_up_sequence(void)
            "2000 ms after the step: next step to 8800");
 
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.s.gain_ma == 400, "checked again, gain 400");
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.s.gain_ma == 900, "checked again, gain 900");
     sim_after(&m, 1300);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
-           "IBUS 1800 + gain 400 <= cap, (8700 + 200) x 2200 <= 21.5 W: step to vmax 9000");
+           "IBUS 1300 + gain 900 <= cap, (8700 + 200) x 2200 <= 21.5 W: step to vmax 9000");
     sim_after(&m, 2000);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
            "at vmax: hold (reason 14)");
@@ -424,9 +462,9 @@ static void test_up_limits(void)
                m.s.base_mv == 8820 && m.s.verify && m.s.step_to_mv == 9000,
            "record 8820, vmax 9000: up to exactly 9000 (180 mV)");
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.s.verify && m.s.no_follow == 0 && m.s.gain_ma == 360 &&
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.s.verify && m.s.no_follow == 0 && m.s.gain_ma == 900 &&
                m.set_volt_calls == 1,
-           "VBUS +180 followed (gain 360), then at vmax: hold");
+           "VBUS +180 followed (IBUS +360, gain 900), then at vmax: hold");
     m.r.ibus_ma = 2401;
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8820 && m.set_volt_calls == 2,
@@ -444,14 +482,14 @@ static void test_up_limits(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800, "record 8600, vmax 9000: 8800 as before");
     sim_init(&m, 8820);
-    m.lease.limits.pmax_mw = 16556;
+    m.lease.limits.pmax_mw = 19232;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000,
-           "power checks VBUS one pulse up, shortened step too: (8720 + 200) x 1800 = 16.056 W fits 16.556 - 0.5 W");
+           "power checks VBUS one pulse up, shortened step too: (8720 + 200) x 2100 = 18.732 W fits 19.232 - 0.5 W");
     sim_init(&m, 8820);
-    m.lease.limits.pmax_mw = 16555;
+    m.lease.limits.pmax_mw = 19231;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER && !m.set_volt_calls, "... and holds at pmax 16.555 W");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER && !m.set_volt_calls, "... and holds at pmax 19.231 W");
     EXPECT(ouc_qc3b_up_target(8600, 9000) == 8800 && ouc_qc3b_up_target(8820, 9000) == 9000 &&
                ouc_qc3b_up_target(8900, 9000) == 9000 && ouc_qc3b_up_target(8901, 9000) == 0 &&
                ouc_qc3b_up_target(9000, 9000) == 0 && ouc_qc3b_up_target(9400, 9500) == 9500,
@@ -460,26 +498,26 @@ static void test_up_limits(void)
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
-    m.r.ibus_ma = 1500;
+    m.r.ibus_ma = 1200;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER && !m.set_volt_calls, "(8900 + 200) mV x 2300 mA > 19.5 W: hold");
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
     m.lease.limits.pmax_mw = 22000;
-    m.r.ibus_ma = 1500;
+    m.r.ibus_ma = 1200;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9200, "same with pmax 22 W: up");
 
     /* S2 (0.2.3): up while IBUS + gain <= cap, no up hysteresis (down stays above cap + 100). */
     sim_prime(&m, 8400, 8600);
     m.lease.limits.pmax_mw = 22000;
-    m.r.ibus_ma = 1500;
+    m.r.ibus_ma = 1200;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP, "IBUS + gain = cap: up");
     sim_prime(&m, 8400, 8600);
     m.lease.limits.pmax_mw = 22000;
-    m.r.ibus_ma = 1501;
+    m.r.ibus_ma = 1201;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && !m.set_volt_calls, "IBUS + gain = cap + 1: hold (0.2.2 stepped)");
 
@@ -498,11 +536,11 @@ static void test_up_limits(void)
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VBAT, "smart charge delta_fv lowers the up margin");
 
     sim_prime(&m, 8400, 8600);
-    m.r.ibat_vote_ma = 3500;
+    m.r.ibat_vote_ma = 4100;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBAT, "IBAT + 2 gain = div2_single vote: hold");
     sim_prime(&m, 8400, 8600);
-    m.r.ibat_vote_ma = 3501;
+    m.r.ibat_vote_ma = 4101;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP, "IBAT + 2 gain below the vote: up");
     sim_prime(&m, 8400, 8600);
@@ -513,11 +551,11 @@ static void test_up_limits(void)
 
     /* M3: the temperature zone limit lowers the IBAT ceiling too. */
     sim_prime(&m, 8400, 8600);
-    m.v.temp_max_cur = 3500;
+    m.v.temp_max_cur = 4100;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBAT, "IBAT + 2 gain = temp_max_cur: hold");
     sim_prime(&m, 8400, 8600);
-    m.v.temp_max_cur = 3501;
+    m.v.temp_max_cur = 4101;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP, "IBAT + 2 gain below temp_max_cur: up");
     sim_prime(&m, 8400, 8600);
@@ -641,6 +679,7 @@ static void test_down(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "VBUS > vmax + 200: down (reason 9)");
     sim_prime(&m, 8400, 8800);
+    m.lease.limits.pmax_mw = 22000; /* (9200 + 200) x (1000 + 1100) = 19.74 W fits */
     m.r.vbus_mv = 9200;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && !m.set_volt_calls, "VBUS = vmax + 200: no down, no up");
@@ -661,7 +700,8 @@ static void test_down(void)
     sim_round(&m);
     m.r.ibus_ma = 2500;
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600 && m.s.gain_ma == 1200,
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600 &&
+               m.s.gain_ma == OUC_QC3B_GAIN_MAX_MA && !m.exits,
            "overshoot right after an up step: measured, no step in that round");
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 2,
@@ -774,7 +814,7 @@ static void test_unraised_down(void)
     m.r.vbat_mv = 4406;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9326 && m.set_volt_calls == 1,
-           "same with vmax 9500: up to 9326 ((8930 + 200) x 1800 <= 19.5 W, IBAT 3500 < 5000, VBAT 4406 < 4420)");
+           "same with vmax 9500: up to 9326 ((8930 + 200) x 2100 <= 19.5 W, IBAT 4100 < 5000, VBAT 4406 < 4420)");
 
     /* Raised above a base over vmax: walks back as 12, then holds as 14 at base. */
     sim_prime(&m, 9126, 9326);
@@ -793,18 +833,24 @@ static void test_return(void)
     struct sim m;
     unsigned int elapsed = 0;
 
+    /* 0.2.4: after an up step of ours the lease end exits instead (test_lease_end). */
     sim_init(&m, 8400);
     sim_round(&m);
     m.lease.active = 0;
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600 && m.readings_taken,
-           "lease gone right after a step: measured, no step in that round");
+    EXPECT(m.plan.reason == OUC_QC3B_R_EXITED && m.trigger == OUC_QC3B_TRIG_LEASE && m.v.cur_adp_volt == 8600 &&
+               m.set_volt_calls == 1,
+           "lease gone right after an up step: safe exit, no return step");
+
+    /* Untainted (a record stock moved above the base): the walk back is unchanged. */
+    sim_prime(&m, 8400, 8600);
+    m.lease.active = 0;
     m.readings_ok = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400 && !m.exits && !m.ret,
+           "untainted, lease gone: steps back to base, readings or not (reason 12), no exit");
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400,
-           "then steps back to base, readings or not (reason 12)");
-    sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 2 &&
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 1 &&
                !m.readings_taken,
            "at base: reason 1, no readings, no further steps");
     EXPECT(!ouc_qc3b_active(&m.s, m.now), "status ACTIVE clears at base");
@@ -842,12 +888,12 @@ static void test_return(void)
     }
     EXPECT(m.v.cur_adp_volt == 8000 && m.set_volt_calls == 7 && elapsed <= OUC_QC3B_EXIT_WAIT_MS,
            "7 return steps from 9400 to 8000 inside the 12 s unload wait");
-    EXPECT(!ouc_qc3b_drain_wait(&m.s, m.now), "at base: unload stops waiting");
+    EXPECT(!ouc_qc3b_drain_wait(&m.s, &m.g, m.now), "at base: unload stops waiting");
     sim_prime(&m, 8400, 9000);
     m.lease.active = 0;
     sim_round(&m);
-    EXPECT(ouc_qc3b_drain_wait(&m.s, m.now + MS(2000)), "raised, rounds coming: unload waits");
-    EXPECT(!ouc_qc3b_drain_wait(&m.s, m.now + MS(2001)) && ouc_qc3b_active(&m.s, m.now + MS(2001)),
+    EXPECT(ouc_qc3b_drain_wait(&m.s, &m.g, m.now + MS(2000)), "raised, rounds coming: unload waits");
+    EXPECT(!ouc_qc3b_drain_wait(&m.s, &m.g, m.now + MS(2001)) && ouc_qc3b_active(&m.s, m.now + MS(2001)),
            "no round for 2 s (unplugged, stopped): unload stops waiting");
 }
 
@@ -932,40 +978,53 @@ static void test_report(void)
     EXPECT(ouc_qc3b_report(&m.s, m.now + MS(3001)) == ouc_qc3b_info(200, 0, 0, OUC_QC3B_R_UP),
            "older readings read as 0, the rest stays");
     sim_after(&m, 700);
-    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8500, 1400, OUC_QC3B_R_INTERVAL),
-           "each reading round refreshes them");
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8500, 1400, OUC_QC3B_R_HOLD_POWER),
+           "each reading round refreshes them (gain 900: 8700 x 2300 > 19.5 W holds)");
     m.stock_delta_mv = 200;
     sim_after(&m, 700);
-    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 0, 0, OUC_QC3B_R_STOCK_STEPPED),
-           "a round without readings shows 0");
+    EXPECT(m.readings_taken && ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 8500, 1400, OUC_QC3B_R_STOCK_STEPPED),
+           "a tainted plug reads in every round, stock stepping too");
     m.stock_delta_mv = 0;
     m.readings_ok = 0;
     sim_after(&m, 700);
     EXPECT(m.readings_taken && ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 0, 0, OUC_QC3B_R_READ_FAILED),
            "a failed reading shows 0");
+    sim_prime(&m, 8400, 8600);
+    m.stock_delta_mv = 200;
+    sim_round(&m);
+    EXPECT(!m.readings_taken && ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 0, 0, OUC_QC3B_R_STOCK_STEPPED),
+           "an untainted round without readings shows 0");
 }
 
 static void test_gain(void)
 {
     struct sim m;
 
+    EXPECT(OUC_QC3B_GAIN_INIT_MA == 1100 && OUC_QC3B_GAIN_MIN_MA == 900 && OUC_QC3B_GAIN_MAX_MA == 1500,
+           "gain: 1100 at session start, learned within 900..1500");
     sim_init(&m, 8400);
+    EXPECT(m.s.gain_ma == 1100, "gain: a new session expects 1100");
     m.ibus_per_step_ma = 0;
     sim_round(&m);
     m.r.ibus_ma = 1100;
     sim_after(&m, 700);
-    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA, "small IBUS rise: gain clamps to 300");
+    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA, "small IBUS rise: gain clamps to 900");
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.r.ibus_ma = 1999;
+    sim_after(&m, 700);
+    EXPECT(m.s.gain_ma == 999, "IBUS +999: gain 999");
     sim_init(&m, 8400);
     sim_round(&m);
     m.r.ibus_ma = 700;
     sim_after(&m, 700);
-    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA, "IBUS fell: gain clamps to 300");
+    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA, "IBUS fell: gain clamps to 900");
     sim_init(&m, 8400);
     sim_round(&m);
     m.r.ibus_ma = 2900;
     sim_after(&m, 700);
     EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MAX_MA && m.plan.reason == OUC_QC3B_R_INTERVAL,
-           "big IBUS rise: gain clamps to 1200");
+           "big IBUS rise: gain clamps to 1500");
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8400, "... and the overshoot steps down");
 
@@ -976,12 +1035,17 @@ static void test_gain(void)
     EXPECT(m.s.verify, "a failed reading keeps the step check pending");
     m.readings_ok = 1;
     sim_after(&m, 700);
-    EXPECT(!m.s.verify && m.s.gain_ma == 400 && m.s.no_follow == 0, "the next good reading checks it");
+    EXPECT(!m.s.verify && m.s.gain_ma == 900 && m.s.no_follow == 0, "the next good reading checks it");
 
     sim_prime(&m, 8400, 8600);
     m.s.gain_ma = 0;
     sim_round(&m);
-    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_INIT_MA && m.plan.reason == OUC_QC3B_R_UP, "an invalid gain falls back to 800");
+    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_INIT_MA && m.plan.reason == OUC_QC3B_R_UP,
+           "an invalid gain falls back to 1100");
+    sim_prime(&m, 8400, 8600);
+    m.s.gain_ma = 1501;
+    sim_round(&m);
+    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_INIT_MA, "a gain above 1500 falls back to 1100");
 
     sim_init(&m, 8400);
     m.set_volt_ok = 0;
@@ -1090,9 +1154,9 @@ static int hold_round(unsigned int terms)
     sim_prime(&m, 8400, terms & H_VMAX ? 8920 : 8600); /* 8920: under 100 mV to vmax 9000 */
     m.lease.limits.pmax_mw = terms & H_POWER ? 15000 : 22000;
     if (terms & H_IBUS)
-        m.r.ibus_ma = 1600;        /* 1600 + 800 > 2300 */
+        m.r.ibus_ma = 1600;        /* 1600 + 1100 > 2300 */
     if (terms & H_IBAT)
-        m.r.ibat_vote_ma = 3000;   /* 1900 + 2 x 800 >= 3000 */
+        m.r.ibat_vote_ma = 3000;   /* 1900 + 2 x 1100 >= 3000 */
     if (terms & H_VBAT)
         m.r.vbat_mv = 4400;        /* >= 4480 - 0 - 80, under the 4450 down gate */
     if (terms & H_NO_FOLLOW)
@@ -1175,7 +1239,7 @@ static void test_diag_log(void)
     EXPECT(d.reason == 17 && d.cur_mv == 8600 && d.base_mv == 8400 && d.vmax_mv == 9000 && d.vbus_mv == 8500 &&
                d.ibus_ma == 1000 && d.ibat_ma == 1900 && d.vote_ma == 3000 && d.temp_max_cur_ma == 2800 &&
                d.ibat_cap_ma == 2800 && d.vbat_mv == 4000 && d.fv_mv == 4480 && d.delta_fv_mv == 0 &&
-               d.gain_ma == 800 && d.no_follow == 1 && d.read_fails == 1,
+               d.gain_ma == 1100 && d.no_follow == 1 && d.read_fails == 1 && d.soc_pct == 50,
            "diag line fields, cap = min(5000, vote, temp_max_cur)");
     m.lease.active = 0;
     ouc_qc3b_diag_fill(&m.s, &o, &m.lease, &m.r, OUC_QC3B_R_RETURN, &d);
@@ -1522,7 +1586,7 @@ static void test_adsp_sim(void)
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.last_request_mv == 8233 && m.adsp_mv == 8400 &&
                m.v.cur_adp_volt == 8432 && m.r.vbus_mv == 8468,
            "adsp: down requests 8233, T 8400, record 8432, VBUS moved");
-    m.r.ibus_ma = 1000;
+    m.r.ibus_ma = 800;             /* 800 + gain 1401 <= 2300 */
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && !m.s.verify && m.s.no_follow == 0 && m.s.down_fails == 0,
            "adsp: the down checks as followed");
@@ -1557,7 +1621,7 @@ static void test_adsp_sim(void)
                m.v.cur_adp_volt == 9326,
            "adsp: down to the base 9326 requests 9127, T 9200");
     m.adsp_mv = 9310;              /* T in (9300, 9326]: the shortened step sends no pulse */
-    m.r.ibus_ma = 1000;
+    m.r.ibus_ma = 800;             /* 800 + gain 1401 <= 2300 */
     m.r.vbus_mv = 9340;            /* 110 mV under VBUS at the down step: followed */
     sim_after(&m, 700);
     sim_after(&m, 1400);
@@ -1618,8 +1682,8 @@ static void test_release(void)
     m.lease.active = 1;
     sim_after(&m, 700);
     EXPECT(m.plan.reason == OUC_QC3B_R_RELEASED && m.set_volt_calls == 2, "release: no down for cur > vmax");
-    EXPECT(ouc_qc3b_active(&m.s, m.now) && !ouc_qc3b_drain_wait(&m.s, m.now),
-           "release: still raised (status ACTIVE), unload does not wait");
+    EXPECT(ouc_qc3b_active(&m.s, m.now) && !ouc_qc3b_drain_wait(&m.s, &m.g, m.now),
+           "release: still raised (status ACTIVE), untainted: unload does not wait");
 
     /* The existing reset paths end the release. */
     m.lease.limits.vmax_mv = 9000;
@@ -1694,38 +1758,38 @@ static void test_up_margins(void)
     m.r.vbus_mv = 8468;
     m.r.ibus_ma = 1512;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER && !m.set_volt_calls,
-           "field: (8468 + 200) x (1512 + 800) = 20.04 W > 19.5 W: hold (0.2.2 stepped)");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && !m.set_volt_calls,
+           "field: IBUS 1512 + gain 1100 > 2500: hold (0.2.2 stepped)");
     sim_prime(&m, 8432, 8432);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
     m.r.vbus_mv = 8468;
-    m.r.ibus_ma = 1449; /* 8668 x 2249 = 19.494 W */
+    m.r.ibus_ma = 1149; /* 8668 x 2249 = 19.494 W */
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP, "8668 x 2249 = 19.494 W <= 19.5 W: up");
     sim_prime(&m, 8432, 8432);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
     m.r.vbus_mv = 8468;
-    m.r.ibus_ma = 1450; /* 8668 x 2250 = 19.503 W */
+    m.r.ibus_ma = 1150; /* 8668 x 2250 = 19.503 W */
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER, "8668 x 2250 = 19.503 W: hold");
     sim_prime(&m, 8432, 8432);
     m.lease.limits.vmax_mv = 9500;
     m.r.vbus_mv = 8468;
-    m.r.ibus_ma = 1512;
+    m.r.ibus_ma = 1201;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS, "same with IBUS cap 2300: 1512 + 800 > 2300, hold (0.2.2: <= 2350)");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS, "IBUS cap 2300: 1201 + 1100 > 2300, hold (0.2.2: <= 2350)");
     sim_prime(&m, 8400, 8600);
     m.lease.limits.pmax_mw = 20000;
     m.r.vbus_mv = 8800; /* VBUS above the record: power uses VBUS, not the target */
-    m.r.ibus_ma = 1300; /* 9000 x 2100 = 18.9 W; the target 8800 would give 18.48 W */
+    m.r.ibus_ma = 1000; /* 9000 x 2100 = 18.9 W; the target 8800 would give 18.48 W */
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP, "VBUS 8800 over record 8600: 9000 x 2100 = 18.9 W, up");
     sim_prime(&m, 8400, 8600);
     m.lease.limits.pmax_mw = 19399;
     m.r.vbus_mv = 8800;
-    m.r.ibus_ma = 1300;
+    m.r.ibus_ma = 1000;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER, "... 18.9 W > 19.399 - 0.5 W: hold (the target would fit)");
 
@@ -1743,6 +1807,439 @@ static void test_up_margins(void)
            "power 19.9985 W, IBUS 2300 at the cap: no down, IBUS hold first");
     EXPECT(ouc_qc3b_pmax_uw(&m.lease) - OUC_QC3B_POWER_UP_MARGIN_MW * 1000LL == 19500000LL,
            "up power limit: 20 W lease leaves 19.5 W");
+}
+
+/* 0.2.4: no up step at SOC >= 85. */
+static void test_soc_gate(void)
+{
+    struct sim m;
+
+    sim_prime(&m, 8400, 8600);
+    m.r.soc_pct = 85;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_SOC && !m.set_volt_calls, "SOC 85: no up step (reason 23)");
+    sim_prime(&m, 8400, 8600);
+    m.r.soc_pct = 84;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800, "SOC 84: up");
+    sim_prime(&m, 8400, 8600);
+    m.r.soc_pct = -1;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP, "SOC unknown: no SOC hold");
+    sim_prime(&m, 8400, 8920);
+    m.r.soc_pct = 90;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX, "SOC hold comes after vmax");
+    sim_prime(&m, 8400, 8600);
+    m.r.soc_pct = 90;
+    m.r.ibus_ma = 1600;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_SOC, "... and before IBUS");
+    sim_prime(&m, 8400, 8800);
+    m.r.soc_pct = 90;
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "SOC does not stop down steps");
+    EXPECT(ouc_qc3b_soc(0) == 0 && ouc_qc3b_soc(85) == 85 && ouc_qc3b_soc(100) == 100 && ouc_qc3b_soc(-1) == -1 &&
+               ouc_qc3b_soc(101) == -1 && ouc_qc3b_soc(-22) == -1,
+           "SOC getter: 0..100, anything else unknown");
+}
+
+/* A plug tainted by one followed up step 8400 -> 8600 and its check; then VBUS / IBUS stay as the test sets them. */
+static void sim_tainted(struct sim *m)
+{
+    sim_init(m, 8400);
+    m->lease.limits.pmax_mw = 22000;
+    sim_round(m);
+    sim_after(m, 700);
+    m->follow = 0;
+}
+
+/* 0.2.4: the taint belongs to the plug. */
+static void test_taint(void)
+{
+    struct sim m;
+
+    sim_init(&m, 8400);
+    EXPECT(!m.g.tainted, "taint: a new plug is clean");
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.g.tainted && !m.g.exited && !m.exits,
+           "taint: an up request that went out taints the plug");
+    sim_init(&m, 8400);
+    m.set_volt_ok = 0;
+    sim_round(&m);
+    EXPECT(m.set_volt_calls == 1 && !m.g.tainted, "taint: a failed set_volt does not");
+    sim_init(&m, 8400);
+    m.follow = 0;
+    sim_round(&m);
+    EXPECT(m.g.tainted, "taint: an unfollowed up step does (the request went out)");
+    sim_prime(&m, 8400, 8800);
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.set_volt_calls == 1 && !m.g.tainted,
+           "taint: a down step does not");
+
+    sim_tainted(&m);
+    sim_after(&m, 10001);
+    EXPECT(m.s.base_mv == 8600 && m.g.tainted && !m.exits, "taint: a stale gap resets the session, not the plug");
+    m.v.cur_adp_volt = 9000;
+    sim_after(&m, 700);
+    EXPECT(m.s.base_mv == 9000 && m.g.tainted && !m.exits,
+           "taint: stock moving cur_adp_volt resets the session, not the plug");
+    m.v.charge_flag = 0;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NOT_REGULATING && m.g.tainted && m.readings_taken,
+           "taint: kept while stock is not regulating, and it reads in every round");
+    m.v.charge_flag = 1;
+    m.v.cur_adp_volt = 8400;
+    sim_after(&m, 700);
+    EXPECT(m.g.tainted && !m.exits, "taint: kept when stock reopens the path in the same plug");
+    m.v.adp_type = 6;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NOT_QC3B && !m.g.tainted && !m.exits, "taint: a QC3 A round clears it");
+    sim_tainted(&m);
+    m.v.dt[OUC_MCA_DT_QC3_IBUS] = 2000;
+    m.lease.active = 0;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && m.g.tainted && !m.exits,
+           "taint: without the DT signature nothing is trusted: kept, no exit");
+
+    /* After an exit, total_err tells the next plug. */
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    sim_after(&m, 700);
+    EXPECT(m.g.exited && m.g.err_set && m.v.total_err == OUC_MCA_QC_MAX_ERR_COUNT + 2,
+           "taint: exit wrote 11, the monitor counted it to 12");
+    m.v.total_err = 0;
+    m.v.cur_adp_volt = 8400;
+    m.lease.active = 0;
+    m.r.soc_pct = 50;
+    sim_after(&m, 60000);
+    EXPECT(!m.g.tainted && !m.g.exited && m.trigger == OUC_QC3B_TRIG_NONE && !m.ret && m.exits == 1 &&
+               m.plan.reason == OUC_QC3B_R_NO_LEASE,
+           "taint: total_err 0 after an exit is a new plug: disarmed (no lease end exit)");
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    sim_after(&m, 700);
+    m.v.total_err = 4;
+    m.lease.active = 0;
+    m.r.soc_pct = 50;
+    sim_after(&m, 60000);
+    EXPECT(!m.g.tainted && m.trigger == OUC_QC3B_TRIG_NONE && m.exits == 1,
+           "taint: after an exit that wrote 11, total_err 4 is a new plug too");
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    sim_after(&m, 700);
+    m.v.total_err = 0;
+    m.v.thermal_cur_ptr = 0;
+    sim_after(&m, 700);
+    EXPECT(m.g.tainted && m.trigger == OUC_QC3B_TRIG_AGAIN && m.exits == 2,
+           "taint: total_err 0 without the witnesses is not trusted: fires again");
+}
+
+/* 0.2.4: each trigger, tainted only; IBAT, IBUS and power need 3 good rounds in a row. */
+static void test_safe_triggers(void)
+{
+    struct sim m;
+    int i;
+
+    sim_tainted(&m);
+    EXPECT(m.g.tainted && !m.exits && m.v.cur_adp_volt == 8600 && m.r.vbus_mv == 8500 && m.r.ibus_ma == 1400,
+           "triggers: tainted plug at 8600, VBUS 8500, IBUS 1400, no exit");
+
+    m.r.soc_pct = 85;
+    sim_after(&m, 700);
+    EXPECT(!m.exits && !m.ret && m.plan.reason == OUC_QC3B_R_HOLD_SOC, "SOC 85: up holds, no exit");
+    m.r.soc_pct = 86;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_SOC && m.plan.reason == OUC_QC3B_R_EXITED &&
+               m.ret == OUC_QC3B_SAFE_RET && m.set_volt_calls == 1,
+           "SOC 86: exit at once, reason 22, return -125");
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8500, 1400, OUC_QC3B_R_EXITED),
+           "exit: qc3b-info reason 22");
+
+    sim_tainted(&m);
+    m.r.vbat_mv = 4429;
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.plan.reason == OUC_QC3B_R_HOLD_VBAT, "VBAT = fv - 51: no exit (up holds)");
+    m.r.vbat_mv = 4430;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_VBAT, "VBAT = fv - delta_fv - 50: exit at once");
+    sim_tainted(&m);
+    m.v.delta_fv_mv = 100;
+    m.r.vbat_mv = 4330;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_VBAT, "smart charge delta_fv lowers the VBAT exit");
+
+    sim_tainted(&m);
+    m.r.vbus_mv = 9200;
+    sim_after(&m, 700);
+    EXPECT(!m.exits, "VBUS = vmax + 200: no exit");
+    m.r.vbus_mv = 9201;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_VBUS && m.set_volt_calls == 1 && m.v.cur_adp_volt == 8600,
+           "VBUS > vmax + 200: exit at once, the down step planned in that round is dropped");
+    sim_tainted(&m);
+    m.lease.limits.vmax_mv = 9500;
+    m.r.vbus_mv = 9700;
+    sim_after(&m, 700);
+    EXPECT(!m.exits, "vmax 9500, VBUS 9700: no exit");
+    m.r.vbus_mv = 9701;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_VBUS, "vmax 9500, VBUS 9701: exit");
+
+    sim_tainted(&m);
+    m.r.ibat_ma = 5201;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.g.ibat_over == 2, "IBAT > cap 5000 + 200 for two rounds: not yet");
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_IBAT, "... the third good round in a row exits");
+    sim_tainted(&m);
+    m.r.ibat_ma = 5201;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    m.r.ibat_ma = 5200;
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.g.ibat_over == 0, "IBAT: a good round at cap + 200 breaks the run");
+    m.r.ibat_ma = 5201;
+    sim_after(&m, 700);
+    m.readings_ok = 0;
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.g.ibat_over == 1, "IBAT: a round without readings neither counts nor breaks it");
+    m.readings_ok = 1;
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.g.ibat_over == 2, "IBAT: second good round");
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_IBAT, "IBAT: third good round exits");
+    sim_tainted(&m);
+    m.r.ibat_vote_ma = 3000;       /* oucd thermal or stock vote */
+    m.r.ibat_ma = 3201;
+    for (i = 0; i < 3; ++i)
+        sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_IBAT, "IBAT over the div2_single vote + 200: exit");
+    sim_tainted(&m);
+    m.v.temp_max_cur = 2000;       /* stock temperature zone */
+    m.r.ibat_ma = 2200;
+    for (i = 0; i < 5; ++i)
+        sim_after(&m, 700);
+    EXPECT(!m.exits, "IBAT = temp_max_cur + 200: no exit");
+    m.r.ibat_ma = 2201;
+    for (i = 0; i < 3; ++i)
+        sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_IBAT, "IBAT over temp_max_cur + 200: exit");
+
+    sim_tainted(&m);
+    m.r.ibus_ma = 2600;
+    for (i = 0; i < 5; ++i)
+        sim_after(&m, 700);
+    EXPECT(!m.exits, "IBUS = 2500 + 100: no exit");
+    m.r.ibus_ma = 2601;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.g.ibus_over == 2, "IBUS over for two rounds: not yet");
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_IBUS, "IBUS > 2600 for three good rounds: exit");
+
+    sim_tainted(&m);
+    m.r.vbus_mv = 9000;
+    m.r.ibus_ma = 2555;            /* 22.995 W */
+    for (i = 0; i < 5; ++i)
+        sim_after(&m, 700);
+    EXPECT(!m.exits && m.s.released, "22.995 W: no exit (the session released meanwhile, still read)");
+    sim_tainted(&m);
+    m.r.vbus_mv = 9000;
+    m.r.ibus_ma = 2556;            /* 23.004 W, IBUS under 2600, VBUS under vmax + 200 */
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.g.power_over == 2, "power over 23 W for two rounds: not yet");
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_POWER, "VBUS x IBUS > 23 W for three good rounds: exit");
+
+    sim_tainted(&m);
+    m.s.released = 1;
+    m.r.soc_pct = 90;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_SOC && m.readings_taken, "a released session still exits");
+
+    /* Untainted: nothing exits, whatever the readings. */
+    sim_prime(&m, 8400, 8600);
+    m.r.soc_pct = 95;
+    m.r.vbat_mv = 4470;
+    m.r.vbus_mv = 9300;
+    m.r.ibus_ma = 2700;
+    m.r.ibat_ma = 6000;
+    for (i = 0; i < 5; ++i)
+        sim_after(&m, 700);
+    m.lease.active = 0;
+    for (i = 0; i < 3; ++i)
+        sim_after(&m, 700);
+    EXPECT(!m.exits && !m.g.tainted && !m.ret && m.v.total_err == 0,
+           "untainted: every trigger and a lease end, no exit, no total_err, no return override");
+    EXPECT(strcmp(ouc_qc3b_trigger_name(OUC_QC3B_TRIG_LEASE), "lease end") == 0 &&
+               strcmp(ouc_qc3b_trigger_name(OUC_QC3B_TRIG_AGAIN), "again") == 0 &&
+               strcmp(ouc_qc3b_trigger_name(OUC_QC3B_TRIG_SOC), "soc") == 0,
+           "trigger names for the exit log line");
+}
+
+/* 0.2.4: a lease end on a tainted plug exits instead of returning to base. */
+static void test_lease_end(void)
+{
+    struct sim m;
+
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.lease.active = 0;            /* qc3b off / off */
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_LEASE && m.plan.reason == OUC_QC3B_R_EXITED &&
+               m.ret == OUC_QC3B_SAFE_RET && m.v.total_err == OUC_MCA_QC_MAX_ERR_COUNT + 2 &&
+               m.set_volt_calls == 1 && m.v.cur_adp_volt == 8600,
+           "lease end: off on a tainted plug exits in the next round, no return step");
+    sim_tainted(&m);
+    m.lease_until = m.now + MS(1000);
+    sim_after(&m, 700);
+    EXPECT(!m.exits && m.lease.active, "lease end: before the TTL runs out, no exit");
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_LEASE && !m.lease.active,
+           "lease end: TTL expiry (oucd stopped renewing) exits in the next round");
+    sim_tainted(&m);
+    m.v.cur_adp_volt = 9000;       /* stock moved the record: new session at 9000 */
+    sim_after(&m, 700);
+    m.lease.active = 0;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_LEASE && m.s.base_mv == 9000,
+           "lease end: exits at the session base too (a tainted plug has nothing to return)");
+
+    sim_prime(&m, 8400, 8400);
+    m.lease.active = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && !m.exits && !m.ret && m.v.total_err == 0 && !m.readings_taken,
+           "lease end: off on an untainted plug: no exit, no return override");
+    sim_prime(&m, 8400, 8600);
+    m.lease.active = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400 && !m.exits && !m.ret,
+           "lease end: an untainted session above its base (stock's record) still walks back");
+    sim_prime(&m, 8400, 8400);
+    m.r.soc_pct = 90;              /* no up step: stays untainted */
+    m.lease_until = T0 + MS(500);
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && !m.lease.active && !m.g.tainted && !m.exits && !m.ret,
+           "lease end: TTL expiry on an untainted plug: no exit");
+
+    /* Unload ends the lease and waits for the exit round. */
+    sim_tainted(&m);
+    m.lease.active = 0;
+    EXPECT(ouc_qc3b_drain_wait(&m.s, &m.g, m.now + MS(700)), "unload: a tainted plug not exited yet is waited for");
+    EXPECT(!ouc_qc3b_drain_wait(&m.s, &m.g, m.now + MS(2001)), "unload: ... unless no round came for 2 s");
+    sim_after(&m, 700);
+    EXPECT(m.trigger == OUC_QC3B_TRIG_LEASE && !ouc_qc3b_drain_wait(&m.s, &m.g, m.now),
+           "unload: the next round exits, the wait ends");
+    sim_tainted(&m);
+    m.v.cur_adp_volt = 9000;
+    sim_after(&m, 700);
+    EXPECT(!ouc_qc3b_active(&m.s, m.now) && ouc_qc3b_drain_wait(&m.s, &m.g, m.now + MS(100)),
+           "unload: waits for a tainted plug at the session base too");
+}
+
+/* 0.2.4: what an exit does, and when it fires again. */
+static void test_safe_action(void)
+{
+    struct sim m;
+
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    m.stock_ret = -5;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.ret == -5 && m.g.err_set && m.v.total_err == OUC_MCA_QC_MAX_ERR_COUNT + 2,
+           "action: a failing stock round keeps its own return value, total_err still 11 (+1)");
+
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    m.v.thermal_cur_ptr = 0;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.ret == OUC_QC3B_SAFE_RET && !m.g.err_set && m.v.total_err == 1 &&
+               m.set_volt_calls == 1 && m.plan.reason == OUC_QC3B_R_EXITED,
+           "action: witnesses failing: return override only, total_err untouched (1 by the monitor), no step");
+    m.v.thermal_cur_ptr = INFO_ADDR + 1400;
+    m.r.soc_pct = 50;
+    m.v.cur_adp_volt = 9000;       /* stock reopened the path in the same plug */
+    sim_after(&m, 700);
+    EXPECT(m.exits == 2 && m.trigger == OUC_QC3B_TRIG_AGAIN && m.g.err_set &&
+               m.v.total_err == OUC_MCA_QC_MAX_ERR_COUNT + 2 && m.ret == OUC_QC3B_SAFE_RET,
+           "action: stock regulating again in the same plug (total_err 1): fires again, writes 11 now");
+    m.v.total_err = 13;
+    sim_after(&m, 700);
+    EXPECT(m.exits == 3 && m.trigger == OUC_QC3B_TRIG_AGAIN && m.v.total_err == 14,
+           "action: any later round of the same plug fires again, total_err left alone above 10");
+
+    sim_tainted(&m);
+    m.r.ibus_ma = 2601;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.exits == 1 && m.g.exited && m.g.ibus_over == 0 && m.g.trigger == OUC_QC3B_TRIG_IBUS,
+           "action: an exit starts the in-a-row runs over");
+}
+
+/* 0.2.4: the unplug hook, before stock's USB disconnect / connect event, starts a new plug. */
+static void test_unplug(void)
+{
+    static const int others[] = { 2, 3, 0x0f, 0x100, -1 };
+    struct sim m;
+    unsigned long long last_call;
+    unsigned int i;
+    int kept = 1;
+
+    EXPECT(OUC_QC3B_EVENT_USB_DISCONNECT == 0 && OUC_QC3B_EVENT_USB_CONNECT == 1 && ouc_qc3b_plug_event(0) &&
+               ouc_qc3b_plug_event(1) && !ouc_qc3b_plug_event(2) && !ouc_qc3b_plug_event(0x100) &&
+               !ouc_qc3b_plug_event(-1),
+           "unplug: events 0x00 (disconnect) and 0x01 (connect) only");
+
+    sim_tainted(&m);
+    m.r.soc_pct = 90;
+    sim_after(&m, 700);
+    last_call = m.s.last_call_ns;
+    for (i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+        if (ouc_qc3b_unplug(&m.s, &m.g, others[i]) != 0)
+            kept = 0;
+        if (!m.g.tainted || !m.g.exited || !m.g.err_set || m.g.exits != 1 || m.g.trigger != OUC_QC3B_TRIG_SOC ||
+            m.s.base_mv != 8400 || m.s.last_call_ns != last_call)
+            kept = 0;
+    }
+    EXPECT(kept, "unplug: any other event leaves plug and session alone");
+    EXPECT(ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_DISCONNECT) == 1 && !m.g.tainted && !m.g.exited &&
+               !m.g.err_set && m.g.trigger == OUC_QC3B_TRIG_NONE && !m.g.exits && !m.g.ibat_over &&
+               !m.g.ibus_over && !m.g.power_over,
+           "unplug: disconnect clears a tainted (exited) plug and says so (logged once)");
+    EXPECT(!m.s.base_mv && !m.s.expect_mv && !m.s.last_call_ns && !m.s.verify && !ouc_qc3b_active(&m.s, m.now) &&
+               ouc_qc3b_report(&m.s, m.now) == 0,
+           "unplug: ... and the session: qc3b-info reads no data");
+    EXPECT(ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_CONNECT) == 0 && !m.g.tainted,
+           "unplug: the connect after it finds nothing tainted (no second log line)");
+
+    sim_tainted(&m);
+    m.r.ibus_ma = 2601;
+    sim_after(&m, 700);
+    EXPECT(m.g.ibus_over == 1 && ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_CONNECT) == 1 && !m.g.tainted &&
+               !m.g.ibus_over,
+           "unplug: connect clears a tainted plug that never exited, runs included");
+
+    /* The case it is for: a raised plug unplugged before its exit, oucd leasing only ~20 s into the next plug. */
+    sim_tainted(&m);
+    ouc_qc3b_unplug(&m.s, &m.g, OUC_QC3B_EVENT_USB_DISCONNECT);
+    m.v.cur_adp_volt = 9000;
+    m.lease.active = 0;
+    sim_after(&m, 20000);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && !m.exits && !m.ret && m.v.total_err == 0 && !m.readings_taken,
+           "unplug: the next plug's unleased rounds keep quick charge (no exit)");
+    sim_tainted(&m);
+    m.v.cur_adp_volt = 9000;
+    m.lease.active = 0;
+    sim_after(&m, 20000);
+    EXPECT(m.exits == 1 && m.trigger == OUC_QC3B_TRIG_LEASE && m.ret == OUC_QC3B_SAFE_RET,
+           "unplug: without the hook the taint carries over and the next plug exits at once");
 }
 
 int main(void)
@@ -1771,6 +2268,12 @@ int main(void)
     test_release();
     test_up_margins();
     test_adsp_walk();
+    test_soc_gate();
+    test_taint();
+    test_safe_triggers();
+    test_lease_end();
+    test_safe_action();
+    test_unplug();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");
     return failures != 0;

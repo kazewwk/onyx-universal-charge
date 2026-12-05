@@ -259,6 +259,10 @@ _Static_assert(OUC_MCA_OFF(thermal_cur) == 1392, "thermal_cur");
 _Static_assert(OUC_MCA_OFF(thermal_cur[1]) == 1400, "thermal_cur[CHG_MODE_DIV2]");
 _Static_assert(OUC_MCA_OFF(proc_data) == 1416, "proc_data");
 _Static_assert(OUC_MCA_OFF(proc_data.charge_flag) == 1420, "proc_data.charge_flag");
+/* Safe exit: an int between adp_type (1416, read by the QC3 B check) and the witnessed cur_protocol (1464) */
+_Static_assert(OUC_MCA_OFF(proc_data.total_err) == 1448, "proc_data.total_err");
+_Static_assert(OUC_MCA_OFF(proc_data.error_num[2]) + 4 == OUC_MCA_OFF(proc_data.cur_protocol),
+               "only ints between total_err and cur_protocol");
 _Static_assert(OUC_MCA_OFF(proc_data.cur_protocol) == 1464, "proc_data.cur_protocol");
 _Static_assert(OUC_MCA_OFF(proc_data.work_mode) == 1468, "proc_data.work_mode");
 _Static_assert(OUC_MCA_OFF(proc_data.cur_cp_mode) == 1472, "proc_data.cur_cp_mode");
@@ -282,6 +286,13 @@ enum {
     OUC_MCA_QC_MIN_ADP_VOLT = 5000,         /* MCA_QUICK_CHG_ADP_DEFAULT_VOLT, Q:2157 */
     OUC_MCA_QC_MAX_ADP_VOLT = 9500,         /* MCA_QUICK_CHG_ADP_QC_MAX_VOLT, Q:2158 */
     OUC_MCA_QC_MAX_ADP_CURR = 2500,         /* MCA_QUICK_CHG_ADP_QC_MAX_CURR, Q:2159 */
+    /*
+     * MCA_QUICK_CHG_MAX_ERR_COUNT (QH:120): pre charge check refuses to start
+     * quick charge while proc_data.total_err is above it (Q:2096-2099).
+     * total_err only grows (++), and only exit_charging on unplug clears it
+     * with the rest of proc_data (Q:3494-3500, Q:3538-3540).
+     */
+    OUC_MCA_QC_MAX_ERR_COUNT = 10,
 };
 
 /* Plain copy of the fields one hook call looks at. */
@@ -304,6 +315,7 @@ struct ouc_mca_view {
     int fv_mv;
     int delta_fv_mv;
     int temp_max_cur;               /* proc_data.temp_max_cur[FG_IC_MASTER], temperature zone IBAT cap */
+    int total_err;                  /* proc_data.total_err */
 };
 
 static inline int ouc_mca_dt_ok(const struct ouc_mca_view *v)

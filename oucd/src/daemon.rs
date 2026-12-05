@@ -131,12 +131,13 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
         record_error(sys, &mut events, "actuator_error", "下发充电投票失败", result, &mut vote_error);
 
         // The lease raises the Buck defaults; the votes above only lower them.
-        let decision = eligibility.decide(&boost::Input {
+        // On QC3 class B the KPM assists VBUS instead (a separate lease).
+        let plan = eligibility.decide(&boost::Input {
             disabled, charger, batt_c: raw[SensorId::Batt as usize], state: output.state,
             leased: leases.leased(now),
         }, &cfg, now);
-        leases.tick(sys, &decision, !disabled && cfg.mode != Mode::Stock && cfg.boost.enabled, now);
-        let kpm_status = leases.report(&decision, cfg.boost.enabled, now);
+        leases.tick(sys, &plan, !disabled && cfg.mode != Mode::Stock && cfg.boost.enabled, now);
+        let kpm_status = leases.report(&plan, cfg.boost.enabled, now);
 
         let desired = if disabled {
             Desired::Disabled
@@ -246,6 +247,9 @@ struct Observation {
     reason: String,
     boost: bool,
     boost_reason: String,
+    assist: bool,
+    assist_delta_mv: Option<u32>,
+    assist_reason: String,
 }
 
 // Closed-loop states flip with every deadband crossing; the log records only
@@ -263,6 +267,7 @@ impl Observation {
             state: out.state, scene: scene.active, proto: charger.proto, path: charger.path,
             charger_label: charger.label, guard: out.guard, overrides,
             reason: out.reason.clone(), boost: kpm.lease, boost_reason: kpm.reason.clone(),
+            assist: kpm.qc3b.active, assist_delta_mv: kpm.qc3b.delta_mv, assist_reason: kpm.qc3b.reason.clone(),
         }
     }
 
@@ -294,6 +299,19 @@ impl Observation {
                 events.add(sys, Level::Info, "boost_exit", format!("协议提升已停止：{}", self.boost_reason));
             }
         }
+        // QC3 B assist: when the KPM first raises VBUS above its base, and
+        // when it is back at the base (status bit 7).
+        if prior.map_or(self.assist, |prev| prev.assist != self.assist) {
+            if self.assist {
+                let msg = match self.assist_delta_mv {
+                    Some(mv) => format!("QC3 B 类辅助升压已开始：VBUS 抬高 {mv} mV"),
+                    None => "QC3 B 类辅助升压已开始".into(),
+                };
+                events.add(sys, Level::Info, "qc3b_start", msg);
+            } else {
+                events.add(sys, Level::Info, "qc3b_stop", format!("QC3 B 类辅助升压已停止：{}", self.assist_reason));
+            }
+        }
     }
 }
 
@@ -304,10 +322,25 @@ mod tests {
     use serde_json::json;
 
     fn observed(lease: bool, reason: &str) -> Observation {
+        observed_assist(lease, reason, status::Qc3bStatus::default())
+    }
+
+    fn observed_assist(lease: bool, reason: &str, qc3b: status::Qc3bStatus) -> Observation {
         let kpm = status::Kpm {
-            loaded: true, sig_ok: true, hooked: true, enabled: true, lease, values: None, reason: reason.into(),
+            loaded: true, sig_ok: true, hooked: true, enabled: true, lease, values: None, reason: reason.into(), qc3b,
         };
         Observation::new(&Output::default(), &Scene::default(), Charger::default(), install::State::default(), &kpm)
+    }
+
+    fn assist(active: bool, delta_mv: Option<u32>, reason: &str) -> status::Qc3bStatus {
+        status::Qc3bStatus { lease: active, active, delta_mv, vbus_mv: None, ibus_ma: None, reason: reason.into() }
+    }
+
+    fn logged(sys: &FakeSys, prefix: &str) -> Vec<String> {
+        status::events(sys, 100).iter().map(|event| json!(event))
+            .filter(|event| event["code"].as_str().is_some_and(|code| code.starts_with(prefix)))
+            .map(|event| format!("{} {}", event["code"].as_str().unwrap(), event["msg"].as_str().unwrap()))
+            .collect()
     }
 
     #[test]
@@ -323,11 +356,38 @@ mod tests {
             tick.log(&sys, &mut events, i.checked_sub(1).map(|prev| &ticks[prev]));
         }
         events.flush(&sys).unwrap();
-        let logged: Vec<_> = status::events(&sys, 100).iter().map(|event| json!(event))
-            .filter(|event| event["code"].as_str().is_some_and(|code| code.starts_with("boost")))
-            .map(|event| format!("{} {}", event["code"].as_str().unwrap(), event["msg"].as_str().unwrap()))
-            .collect();
-        assert_eq!(logged, ["boost_enter 已提升 QC2：输入 1600 mA，充电 3600 mA", "boost_exit 协议提升已停止：未连接有线充电器"]);
+        assert_eq!(logged(&sys, "boost"), ["boost_enter 已提升 QC2：输入 1600 mA，充电 3600 mA", "boost_exit 协议提升已停止：未连接有线充电器"]);
+        assert!(logged(&sys, "qc3b").is_empty());
+    }
+
+    #[test]
+    fn logs_only_starting_and_stopping_the_qc3b_assist() {
+        let sys = FakeSys::default();
+        let mut events = EventLog::load(&sys);
+        let pump = "QC3 B 类走电荷泵，由 QC3 B 类升压处理";
+        let ticks = [
+            observed_assist(false, pump, assist(false, None, "等待充电器类型稳定（3 秒）")),
+            observed_assist(false, pump, assist(false, None, "未租约")),
+            observed_assist(false, pump, assist(true, Some(200), "升压中")),
+            observed_assist(false, pump, assist(true, Some(800), "已到上限，保持")),
+            observed_assist(false, pump, assist(true, Some(400), "电流或功率到上限，降压")),
+            observed_assist(false, "未连接有线充电器", assist(false, None, "未连接有线充电器")),
+            observed_assist(false, "未连接有线充电器", assist(false, None, "未连接有线充电器")),
+        ];
+        for (i, tick) in ticks.iter().enumerate() {
+            tick.log(&sys, &mut events, i.checked_sub(1).map(|prev| &ticks[prev]));
+        }
+        events.flush(&sys).unwrap();
+        assert_eq!(logged(&sys, "qc3b"), [
+            "qc3b_start QC3 B 类辅助升压已开始：VBUS 抬高 200 mV", "qc3b_stop QC3 B 类辅助升压已停止：未连接有线充电器",
+        ]);
+        assert!(logged(&sys, "boost").is_empty());
+        // Already assisting when oucd starts: one start event, no delta known.
+        let sys = FakeSys::default();
+        let mut events = EventLog::load(&sys);
+        observed_assist(false, pump, assist(true, None, "等待 KPM 数据")).log(&sys, &mut events, None);
+        events.flush(&sys).unwrap();
+        assert_eq!(logged(&sys, "qc3b"), ["qc3b_start QC3 B 类辅助升压已开始"]);
     }
 
     #[test]

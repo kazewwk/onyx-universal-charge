@@ -368,6 +368,33 @@ static inline int ouc_qc3b_verify(struct ouc_qc3b_session *s, int cur_mv, const 
     return ouc_qc3b_grid(r->vbus_mv, s->step_from_mv, s->base_mv);
 }
 
+/*
+ * Up-step room, leased and nothing over a limit: 0 when every limit has room
+ * for one more step, else the first one that has none (OUC_QC3B_R_HOLD_*).
+ * The order only picks the reason; any failing term holds.
+ */
+static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
+                                const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r, int cur_mv,
+                                int vmax_mv)
+{
+    int gain = s->gain_ma;
+    int next = cur_mv + OUC_QC3B_STEP_MV;
+
+    if (next > vmax_mv)
+        return OUC_QC3B_R_HOLD_VMAX;
+    if (r->ibus_ma + gain > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_UP_HYS_MA)
+        return OUC_QC3B_R_HOLD_IBUS;
+    if ((long long)next * (r->ibus_ma + gain) > ouc_qc3b_pmax_uw(l))
+        return OUC_QC3B_R_HOLD_POWER;
+    if (r->ibat_ma + 2 * gain >= ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma))
+        return OUC_QC3B_R_HOLD_IBAT;
+    if (r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_VBAT_UP_MARGIN_MV)
+        return OUC_QC3B_R_HOLD_VBAT;
+    if (s->no_follow >= OUC_QC3B_NO_FOLLOW_MAX)
+        return OUC_QC3B_R_HOLD_NO_FOLLOW;
+    return 0;
+}
+
 static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
                                    const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r,
                                    int readings_ok, struct ouc_qc3b_plan *p)
@@ -432,17 +459,13 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
 
     /* Leased, nothing over a limit: one step up if every limit has room for its effect. */
     {
-        int gain, next = cur + OUC_QC3B_STEP_MV;
+        int hold;
 
         if (s->gain_ma < OUC_QC3B_GAIN_MIN_MA || s->gain_ma > OUC_QC3B_GAIN_MAX_MA)
             s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
-        gain = s->gain_ma;
-        if (s->no_follow >= OUC_QC3B_NO_FOLLOW_MAX ||
-            r->ibus_ma + gain > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_UP_HYS_MA || next > vmax ||
-            (long long)next * (r->ibus_ma + gain) > ouc_qc3b_pmax_uw(l) ||
-            r->ibat_ma + 2 * gain >= ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma) ||
-            r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_VBAT_UP_MARGIN_MV) {
-            p->reason = OUC_QC3B_R_HOLD;
+        hold = ouc_qc3b_hold(s, o, l, r, cur, vmax);
+        if (hold) {
+            p->reason = hold;
             return;
         }
         if (ouc_qc3b_abs(r->vbus_mv - cur) >= OUC_QC3B_VBUS_MATCH_MV) {
@@ -454,7 +477,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
             return;
         }
         p->reason = OUC_QC3B_R_UP;
-        p->target_mv = next;
+        p->target_mv = cur + OUC_QC3B_STEP_MV;
     }
 }
 
@@ -521,6 +544,76 @@ static inline void ouc_qc3b_finish(struct ouc_qc3b_session *s, const struct ouc_
 static inline int ouc_qc3b_active(const struct ouc_qc3b_session *s, unsigned long long now)
 {
     return ouc_qc3b_fresh(s, now) && s->base_mv && s->expect_mv > s->base_mv;
+}
+
+/*
+ * dmesg diagnostic line (kpm/ouc.c qc3b_log_round): printed from the hook
+ * when the reason changes (at most once per 2 s), and every 30 s while leased
+ * or above base; only while QC3 B is observed with the witnesses passing.
+ */
+enum {
+    OUC_QC3B_LOG_CHANGE_MS = 2000,
+    OUC_QC3B_LOG_HEARTBEAT_MS = 30000,
+};
+
+struct ouc_qc3b_log {
+    int reason;                      /* last printed, -1: none yet */
+    unsigned long long last_ns;      /* 0: never printed */
+};
+
+struct ouc_qc3b_diag {
+    int reason, cur_mv, base_mv, vmax_mv;
+    int vbus_mv, ibus_ma, ibat_ma, vote_ma, temp_max_cur_ma, ibat_cap_ma;
+    int vbat_mv, fv_mv, delta_fv_mv, gain_ma, no_follow, read_fails;
+};
+
+static inline void ouc_qc3b_log_init(struct ouc_qc3b_log *g)
+{
+    g->reason = -1;
+    g->last_ns = 0;
+}
+
+/* Whether this round prints; records the print. `busy`: leased or above base. */
+static inline int ouc_qc3b_log_due(struct ouc_qc3b_log *g, const struct ouc_qc3b_observed *o, int reason,
+                                   int busy)
+{
+    unsigned long long now = o->now_ns ? o->now_ns : 1;
+    int due;
+
+    if (!o->witness_ok)
+        return 0;
+    if (reason != g->reason)
+        due = ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_CHANGE_MS);
+    else
+        due = busy && ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_HEARTBEAT_MS);
+    if (due) {
+        g->reason = reason;
+        g->last_ns = now;
+    }
+    return due;
+}
+
+/* The values behind one round's decision; readings read 0 when none were taken. */
+static inline void ouc_qc3b_diag_fill(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
+                                      const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r,
+                                      int reason, struct ouc_qc3b_diag *d)
+{
+    d->reason = reason;
+    d->cur_mv = o->cur_mv;
+    d->base_mv = s->base_mv;
+    d->vmax_mv = ouc_qc3b_vmax(l);
+    d->vbus_mv = r->vbus_mv;
+    d->ibus_ma = r->ibus_ma;
+    d->ibat_ma = r->ibat_ma;
+    d->vote_ma = r->ibat_vote_ma;
+    d->temp_max_cur_ma = o->temp_max_cur_ma;
+    d->ibat_cap_ma = ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma);
+    d->vbat_mv = r->vbat_mv;
+    d->fv_mv = o->fv_mv;
+    d->delta_fv_mv = o->delta_fv_mv;
+    d->gain_ma = s->gain_ma;
+    d->no_follow = s->no_follow;
+    d->read_fails = s->read_fails;
 }
 
 /*

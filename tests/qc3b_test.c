@@ -367,7 +367,7 @@ static void test_up_sequence(void)
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
            "IBUS 1800 + gain 400 <= cap + 50: step to vmax 9000");
     sim_after(&m, 2000);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
            "at vmax: hold (reason 11)");
     EXPECT(m.s.base_mv == 8400, "base stays at the session start");
 }
@@ -379,7 +379,7 @@ static void test_up_limits(void)
     sim_prime(&m, 8400, 9000);
     m.r.ibus_ma = 500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "at vmax 9000: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "at vmax 9000: hold");
 
     sim_prime(&m, 8400, 8800);
     m.r.ibus_ma = 500;
@@ -391,7 +391,7 @@ static void test_up_limits(void)
     m.lease.limits.ibus_ma = 2500;
     m.r.ibus_ma = 1500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "9200 mV x 2300 mA > 20 W: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER && !m.set_volt_calls, "9200 mV x 2300 mA > 20 W: hold");
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
@@ -410,12 +410,12 @@ static void test_up_limits(void)
     m.lease.limits.pmax_mw = 22000;
     m.r.ibus_ma = 1551;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "IBUS + gain = cap + 51: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && !m.set_volt_calls, "IBUS + gain = cap + 51: hold");
 
     sim_prime(&m, 8400, 8600);
     m.r.vbat_mv = 4400;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "VBAT = fv - 80: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VBAT && !m.set_volt_calls, "VBAT = fv - 80: hold");
     sim_prime(&m, 8400, 8600);
     m.r.vbat_mv = 4399;
     sim_round(&m);
@@ -424,12 +424,12 @@ static void test_up_limits(void)
     m.v.delta_fv_mv = 100;
     m.r.vbat_mv = 4300;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD, "smart charge delta_fv lowers the up margin");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VBAT, "smart charge delta_fv lowers the up margin");
 
     sim_prime(&m, 8400, 8600);
     m.r.ibat_vote_ma = 3500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD, "IBAT + 2 gain = div2_single vote: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBAT, "IBAT + 2 gain = div2_single vote: hold");
     sim_prime(&m, 8400, 8600);
     m.r.ibat_vote_ma = 3501;
     sim_round(&m);
@@ -438,13 +438,13 @@ static void test_up_limits(void)
     m.r.ibat_vote_ma = 6000;
     m.r.ibat_ma = 3400;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD, "a vote above the DT 5000 mA is capped at 5000");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBAT, "a vote above the DT 5000 mA is capped at 5000");
 
     /* M3: the temperature zone limit lowers the IBAT ceiling too. */
     sim_prime(&m, 8400, 8600);
     m.v.temp_max_cur = 3500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD, "IBAT + 2 gain = temp_max_cur: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBAT, "IBAT + 2 gain = temp_max_cur: hold");
     sim_prime(&m, 8400, 8600);
     m.v.temp_max_cur = 3501;
     sim_round(&m);
@@ -501,7 +501,7 @@ static void test_down(void)
     m.r.vbus_mv = 8300; /* 8300 x 2400 = 19.92 W, under the power cap */
     m.r.ibus_ma = 2400;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "IBUS = cap + 100: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && !m.set_volt_calls, "IBUS = cap + 100: hold");
 
     sim_prime(&m, 8400, 8800);
     m.r.vbus_mv = 8700;
@@ -526,7 +526,7 @@ static void test_down(void)
     sim_prime(&m, 8400, 8800);
     m.r.vbat_mv = 4449;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "VBAT = fv - 31: hold");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VBAT && !m.set_volt_calls, "VBAT = fv - 31: hold");
 
     sim_prime(&m, 8400, 8800);
     m.r.ibus_ma = 2500;
@@ -850,7 +850,7 @@ static void test_follow(void)
            "second unfollowed step rolled back too");
     sim_after(&m, 1400);
     sim_after(&m, 2000);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && m.set_volt_calls == 2, "two in a row: no more up steps");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_NO_FOLLOW && m.set_volt_calls == 2, "two in a row: no more up steps");
 
     sim_prime(&m, 8400, 8800);
     m.s.no_follow = 2;
@@ -905,6 +905,112 @@ static void test_follow(void)
            "record write check: 5000..9500, at most one step above cur");
 }
 
+enum { H_VMAX = 1, H_IBUS = 2, H_POWER = 4, H_IBAT = 8, H_VBAT = 16, H_NO_FOLLOW = 32, H_ALL = 63 };
+
+/*
+ * One leased round at 8600 (base 8400) with room for an up step everywhere
+ * except the given hold terms, nothing over a down limit. Returns the
+ * reason, or -1 if it stepped.
+ */
+static int hold_round(unsigned int terms)
+{
+    struct sim m;
+
+    sim_prime(&m, 8400, terms & H_VMAX ? 8900 : 8600); /* 8900 + 200 > vmax 9000 */
+    m.lease.limits.pmax_mw = terms & H_POWER ? 15000 : 22000;
+    if (terms & H_IBUS)
+        m.r.ibus_ma = 1600;        /* 1600 + 800 > 2300 + 50 */
+    if (terms & H_IBAT)
+        m.r.ibat_vote_ma = 3000;   /* 1900 + 2 x 800 >= 3000 */
+    if (terms & H_VBAT)
+        m.r.vbat_mv = 4400;        /* >= 4480 - 0 - 80, under the 4450 down gate */
+    if (terms & H_NO_FOLLOW)
+        m.s.no_follow = 2;
+    sim_round(&m);
+    return m.set_volt_calls ? -1 : m.plan.reason;
+}
+
+static void test_hold_reasons(void)
+{
+    unsigned int terms;
+    int wrong = 0, eleven = 0;
+
+    EXPECT(hold_round(0) == -1, "hold cases: with room everywhere the round steps up");
+    EXPECT(hold_round(H_VMAX) == OUC_QC3B_R_HOLD_VMAX, "cur + 200 > vmax: reason 14");
+    EXPECT(hold_round(H_IBUS) == OUC_QC3B_R_HOLD_IBUS, "IBUS + gain > cap + 50: reason 15");
+    EXPECT(hold_round(H_POWER) == OUC_QC3B_R_HOLD_POWER, "(cur + 200) x (IBUS + gain) > pmax: reason 16");
+    EXPECT(hold_round(H_IBAT) == OUC_QC3B_R_HOLD_IBAT, "IBAT + 2 gain >= IBAT cap: reason 17");
+    EXPECT(hold_round(H_VBAT) == OUC_QC3B_R_HOLD_VBAT, "VBAT >= fv - delta_fv - 80: reason 18");
+    EXPECT(hold_round(H_NO_FOLLOW) == OUC_QC3B_R_HOLD_NO_FOLLOW, "two unfollowed steps: reason 19");
+
+    EXPECT(hold_round(H_VMAX | H_IBUS) == OUC_QC3B_R_HOLD_VMAX, "vmax and IBUS: vmax first");
+    EXPECT(hold_round(H_IBUS | H_POWER) == OUC_QC3B_R_HOLD_IBUS, "IBUS and power: IBUS first");
+    EXPECT(hold_round(H_POWER | H_IBAT) == OUC_QC3B_R_HOLD_POWER, "power and IBAT: power first");
+    EXPECT(hold_round(H_IBAT | H_VBAT) == OUC_QC3B_R_HOLD_IBAT, "IBAT and VBAT: IBAT first");
+    EXPECT(hold_round(H_VBAT | H_NO_FOLLOW) == OUC_QC3B_R_HOLD_VBAT, "VBAT and no-follow: VBAT first");
+    EXPECT(hold_round(H_VMAX | H_NO_FOLLOW) == OUC_QC3B_R_HOLD_VMAX, "no-follow is checked last");
+    EXPECT(hold_round(H_ALL) == OUC_QC3B_R_HOLD_VMAX, "all six: vmax");
+
+    for (terms = 1; terms <= H_ALL; ++terms) {
+        int reason = hold_round(terms);
+
+        if (reason != OUC_QC3B_R_HOLD_VMAX + __builtin_ctz(terms))
+            ++wrong;
+        if (reason == OUC_QC3B_R_HOLD)
+            ++eleven;
+    }
+    EXPECT(wrong == 0, "all 63 combinations report their first term");
+    EXPECT(eleven == 0, "reason 11 is no longer emitted");
+}
+
+static void test_diag_log(void)
+{
+    struct ouc_qc3b_log g;
+    struct ouc_qc3b_observed o;
+    struct ouc_qc3b_diag d;
+    struct sim m;
+
+    sim_init(&m, 8400);
+    ouc_qc3b_observe(&m.v, 8400, 0, T0, &o);
+    ouc_qc3b_log_init(&g);
+    EXPECT(ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_HOLD_VMAX, 1), "log: first QC3 B round prints");
+    o.now_ns = T0 + MS(700);
+    EXPECT(!ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_HOLD_VMAX, 1), "log: same reason, no print");
+    o.now_ns = T0 + MS(1999);
+    EXPECT(!ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_INTERVAL, 1), "log: a change within 2 s waits");
+    o.now_ns = T0 + MS(2000);
+    EXPECT(ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_INTERVAL, 1), "log: ... and prints 2 s after the last line");
+    o.now_ns = T0 + MS(31999);
+    EXPECT(!ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_INTERVAL, 1), "log: no heartbeat before 30 s");
+    o.now_ns = T0 + MS(32000);
+    EXPECT(ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_INTERVAL, 1), "log: 30 s heartbeat while leased or above base");
+    o.now_ns = T0 + MS(62000);
+    EXPECT(!ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_INTERVAL, 0), "log: no heartbeat when idle");
+    EXPECT(ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_NO_LEASE, 0), "log: a change prints when idle too");
+    o.now_ns = T0 + MS(70000);
+    o.witness_ok = 0;
+    EXPECT(!ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_SIGNATURE, 1) && g.reason == OUC_QC3B_R_NO_LEASE,
+           "log: nothing while the witnesses fail");
+    ouc_qc3b_unseen(T0 + MS(80000), &o);
+    EXPECT(!ouc_qc3b_log_due(&g, &o, OUC_QC3B_R_SIGNATURE, 1), "log: nothing without QC3 B");
+
+    sim_prime(&m, 8400, 8600);
+    m.r.ibat_vote_ma = 3000;
+    m.v.temp_max_cur = 2800;
+    m.s.no_follow = 1;
+    m.s.read_fails = 1;
+    ouc_qc3b_observe(&m.v, 8600, 0, T0, &o);
+    ouc_qc3b_diag_fill(&m.s, &o, &m.lease, &m.r, OUC_QC3B_R_HOLD_IBAT, &d);
+    EXPECT(d.reason == 17 && d.cur_mv == 8600 && d.base_mv == 8400 && d.vmax_mv == 9000 && d.vbus_mv == 8500 &&
+               d.ibus_ma == 1000 && d.ibat_ma == 1900 && d.vote_ma == 3000 && d.temp_max_cur_ma == 2800 &&
+               d.ibat_cap_ma == 2800 && d.vbat_mv == 4000 && d.fv_mv == 4480 && d.delta_fv_mv == 0 &&
+               d.gain_ma == 800 && d.no_follow == 1 && d.read_fails == 1,
+           "diag line fields, cap = min(5000, vote, temp_max_cur)");
+    m.lease.active = 0;
+    ouc_qc3b_diag_fill(&m.s, &o, &m.lease, &m.r, OUC_QC3B_R_RETURN, &d);
+    EXPECT(d.vmax_mv == 9500, "diag vmax without a lease: 9500");
+}
+
 static void test_hard_caps(void)
 {
     struct sim m;
@@ -916,7 +1022,7 @@ static void test_hard_caps(void)
     m.lease.limits.pmax_mw = 40000;
     m.r.ibus_ma = 500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "VBUS never above 9500");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "VBUS never above 9500");
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 12000;
     m.r.vbus_mv = 9701;
@@ -930,12 +1036,13 @@ static void test_hard_caps(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS, "IBUS cap never above 2500 (2601 > 2500 + 100)");
     sim_prime(&m, 8400, 9000);
+    m.lease.limits.vmax_mv = 9500; /* room above 9000, so IBUS is the first limit */
     m.lease.limits.ibus_ma = 4000;
     m.lease.limits.pmax_mw = 22000;
     m.r.vbus_mv = 8000;
     m.r.ibus_ma = 2600;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "IBUS 2600 with a 4000 lease: hold, no up");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && !m.set_volt_calls, "IBUS 2600 with a 4000 lease: hold, no up");
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
@@ -971,6 +1078,8 @@ int main(void)
     test_report();
     test_gain();
     test_follow();
+    test_hold_reasons();
+    test_diag_log();
     test_hard_caps();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");

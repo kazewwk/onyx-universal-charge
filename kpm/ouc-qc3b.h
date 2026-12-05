@@ -13,12 +13,16 @@
  *   ouc_qc3b_record_safe() / ouc_qc3b_request_safe() last checks before the
  *                       kernel writes cur_adp_volt or calls set_volt
  *   ouc_qc3b_finish()   records the outcome in the session
- * The session is copied out of and back into the KPM's locked state; nothing
- * here sleeps or locks.
+ * and, per plug rather than per session (safe exit, below):
+ *   ouc_qc3b_plug_observe()  before the gate: is this still the raised plug
+ *   ouc_qc3b_safe_check()    after the decision: does the plug leave the CP
+ *   ouc_qc3b_plug_finish()   an up step that went out taints the plug
+ * Session and plug are copied out of and back into the KPM's locked state;
+ * nothing here sleeps or locks.
  *
  * Rules:
  *  - Readings are taken in every round that may act: leased, or above the
- *    session base. Down decisions (IBUS, power, IBAT, VBAT, cur > vmax,
+ *    session base, or the plug tainted (safe exit). Down decisions (IBUS, power, IBAT, VBAT, cur > vmax,
  *    VBUS > vmax + 200) and steps back to base ignore the 2 s interval; up
  *    steps keep it. A step in round n allows the next step in round n + 2 at
  *    the earliest, so the round in between always measures the last step.
@@ -29,7 +33,8 @@
  *    Raised, it steps down as reason 9 / 10 / 12.
  *  - An up step targets min(cur + 200, vmax) and needs at least 100 mV of
  *    room (else reason 14), so an off-grid stock record (2 VBAT + delta_volt,
- *    e.g. 8820) still reaches vmax exactly. Up room: IBUS + gain <= IBUS cap,
+ *    e.g. 8820) still reaches vmax exactly. No up step at SOC >= 85 (reason
+ *    23; skipped while SOC cannot be read). Up room: IBUS + gain <= IBUS cap,
  *    and (VBUS + 200) x (IBUS + gain) <= pmax - 500 mW, with the measured
  *    VBUS one pulse higher (a shortened step may still send a full pulse);
  *    the follow check (VBUS moved 100 mV its way) uses the target. Down
@@ -70,8 +75,8 @@
  *    row releases the session (reason 21, also in every later round): the
  *    record keeps what the check gave, and no step of any kind follows (up,
  *    down, walk back, witness return) until the session resets (stale gap,
- *    type change, someone else moving cur_adp_volt). Unload does not wait
- *    for a released session.
+ *    type change, someone else moving cur_adp_volt). It does not stop the
+ *    safe exit, which belongs to the plug.
  *  - Without readings: cur > vmax still steps down, and two failed reading
  *    rounds in a row while above base walk back to base. When only the layout
  *    witnesses fail (DT signature and QC3 B type still hold, same info), a
@@ -82,6 +87,47 @@
  *    request could send no pulse or a down pulse. 0.2.1-0.2.2 did that for a
  *    stale high stock record (reason 20); 0.2.3 dropped it, the VBUS match
  *    rule (reason 13) guards the up steps instead.
+ *  - Gain (expected IBUS rise per up step): 1100 at session start, then the
+ *    IBUS rise a followed up step showed, kept within 900..1500 (on device
+ *    1039 and 1095, both at the charger's ~2.37 A limit).
+ *  - Safe exit (0.2.4): on device no down request ever moved VBUS (two runs,
+ *    80+ requests, ours and stock's), and a raised plug sits at the charger's
+ *    current limit with VBUS at 2 VBAT + ~205 mV, so the charge pump current
+ *    no longer tapers and stock's taper exit (IBAT < 3250, Q:254-256) cannot
+ *    trigger. A raise therefore lasts the whole plug, and safety comes from
+ *    leaving the charge pump instead of lowering VBUS:
+ *      taint: set when one of our up requests went out (set_volt returned 0).
+ *        It belongs to the plug, not the session: stale gaps, stock moving
+ *        cur_adp_volt, stock stopping and reopening the path keep it. It is
+ *        cleared by a regulation round of another type (DT signature holding,
+ *        not QC3 B), or, after an exit, by a witnessed round whose
+ *        proc_data.total_err is back at 0, or at most 10 when the exit had
+ *        raised it to 11: total_err only grows, and only the unplug clears it
+ *        (memset of proc_data, Q:3494-3500), so that round is a new plug.
+ *      triggers, tainted plugs only, in every round that sees QC3 B with the
+ *        DT signature holding, released or not:
+ *        the QC3 B lease has ended (qc3b off, off, TTL expiry, unload): a
+ *        raise cannot be undone, so no return to base, no readings needed;
+ *        with good readings, at once: SOC > 85; VBAT >= fv - delta_fv - 50;
+ *        VBUS > vmax + 200; and each for 3 good rounds in a row (a round
+ *        without good readings neither counts nor breaks the run): IBAT >
+ *        IBAT cap + 200, IBUS > DT 2500 + 100, VBUS x IBUS > 23 W.
+ *      action: total_err set to 11 (MCA_QUICK_CHG_MAX_ERR_COUNT + 1, only
+ *        with the witnesses passing) and the regulation round returns
+ *        nonzero (-125). The monitor then stops quick charge (Q:3452-3456,
+ *        Q:3467-3468): CP off first, stock's default adapter request, the
+ *        Buck charger finishes with CV; pre charge check refuses to restart
+ *        while total_err > 10 (Q:2096-2099). Reason 22, the step planned in
+ *        that round is dropped. The plug is marked exited and does not fire
+ *        again, unless stock regulates in it again (the total_err write did
+ *        not happen): every such round fires again, and stock gives up
+ *        after more than 10 errors anyway.
+ *      unload: ends the lease and waits (up to 12 s, while rounds keep
+ *        coming) for the round that exits; total_err stays at 11 in stock's
+ *        state after the hooks are gone, so stock keeps the CP closed until
+ *        unplug.
+ *    An untainted plug never exits; its rounds are untouched, and a lease end
+ *    there still walks a raise (stock's own record move) back to base.
  */
 
 #include "ouc-control.h"
@@ -94,9 +140,10 @@ enum {
     OUC_QC3B_STEP_ROUNDS = 2,        /* a step in round n allows the next one in round n + 2 */
     OUC_QC3B_STALE_MS = 10000,       /* a longer gap between calls starts a new session */
     OUC_QC3B_READINGS_MS = 3000,     /* qc3b-info shows VBUS / IBUS only this long */
-    OUC_QC3B_GAIN_INIT_MA = 800,     /* expected IBUS rise per step */
-    OUC_QC3B_GAIN_MIN_MA = 300,
-    OUC_QC3B_GAIN_MAX_MA = 1200,
+    OUC_QC3B_GAIN_INIT_MA = 1100,    /* expected IBUS rise per step */
+    OUC_QC3B_GAIN_MIN_MA = 900,
+    OUC_QC3B_GAIN_MAX_MA = 1500,
+    OUC_QC3B_SOC_UP_MAX = 85,        /* no up step at SOC >= 85 */
     OUC_QC3B_IBUS_DOWN_HYS_MA = 100, /* down above cap + 100; up while IBUS + gain <= cap */
     OUC_QC3B_POWER_UP_MARGIN_MW = 500, /* up while (VBUS + 200) x (IBUS + gain) <= pmax - 500 mW */
     OUC_QC3B_DOWN_REQ_MV = 199,      /* a down step requests target - 199 (header comment) */
@@ -114,6 +161,27 @@ enum {
     OUC_QC3B_EXIT_WAIT_MS = 12000,   /* unload waits this long for the walk back to base */
     OUC_QC3B_EXIT_POLL_MS = 100,
     OUC_QC3B_EXIT_IDLE_MS = 2000,    /* ... unless no round came for this long (monitor period 700 ms) */
+    /* safe exit of a tainted plug (header comment) */
+    OUC_QC3B_SAFE_SOC = 85,          /* SOC above this */
+    OUC_QC3B_SAFE_VBAT_MV = 50,      /* VBAT >= fv - delta_fv - 50 */
+    OUC_QC3B_SAFE_IBAT_MA = 200,     /* IBAT > IBAT cap + 200 ... */
+    OUC_QC3B_SAFE_IBUS_MA = 100,     /* IBUS > DT qc3_max_ibus + 100 ... */
+    OUC_QC3B_SAFE_POWER_MW = 23000,  /* VBUS x IBUS > 23 W ... */
+    OUC_QC3B_SAFE_ROUNDS = 3,        /* ... for this many good rounds in a row */
+    OUC_QC3B_SAFE_RET = -125,        /* regulation return value on exit (-ECANCELED) */
+};
+
+/* What made a tainted plug leave the charge pump. */
+enum {
+    OUC_QC3B_TRIG_NONE,
+    OUC_QC3B_TRIG_SOC,
+    OUC_QC3B_TRIG_VBAT,
+    OUC_QC3B_TRIG_VBUS,
+    OUC_QC3B_TRIG_IBAT,
+    OUC_QC3B_TRIG_IBUS,
+    OUC_QC3B_TRIG_POWER,
+    OUC_QC3B_TRIG_LEASE,             /* the QC3 B lease ended: off, qc3b off, TTL expiry, unload */
+    OUC_QC3B_TRIG_AGAIN,             /* stock regulates again in a plug that already exited */
 };
 
 #define OUC_QC3B_NS_PER_MS 1000000ULL
@@ -168,6 +236,7 @@ struct ouc_qc3b_observed {
     int fv_mv;
     int delta_fv_mv;
     int temp_max_cur_ma;             /* temperature zone IBAT cap (Q:1289) */
+    int total_err;                   /* proc_data.total_err (trust it only with witness_ok) */
 };
 
 struct ouc_qc3b_readings {
@@ -176,6 +245,22 @@ struct ouc_qc3b_readings {
     int vbat_mv;                     /* strategy_class_fg_ops_get_voltage */
     int ibat_ma;                     /* -strategy_class_fg_ops_get_current / 1000 */
     int ibat_vote_ma;                /* div2_single effective result, 0: no vote */
+    int soc_pct;                     /* strategy_class_fg_ops_get_soc, -1: unknown (ouc_qc3b_soc()) */
+};
+
+/*
+ * One plug-in's safe exit state (header comment). Not part of the session:
+ * ouc_qc3b_reset() never touches it; only ouc_qc3b_plug_observe() clears it.
+ */
+struct ouc_qc3b_plug {
+    int tainted;                     /* one of our up requests went out in this plug */
+    int exited;                      /* the exit fired; a later round here fires again */
+    int err_set;                     /* ... and left total_err above 10 */
+    int trigger;                     /* OUC_QC3B_TRIG_* of the last exit */
+    int exits;                       /* exits fired in this plug */
+    int ibat_over;                   /* good rounds in a row over the IBAT exit limit */
+    int ibus_over;
+    int power_over;
 };
 
 struct ouc_qc3b_plan {
@@ -292,6 +377,7 @@ static inline void ouc_qc3b_observe(const struct ouc_mca_view *v, int before_mv,
     o->fv_mv = v->fv_mv;
     o->delta_fv_mv = v->delta_fv_mv;
     o->temp_max_cur_ma = v->temp_max_cur;
+    o->total_err = v->total_err;
 }
 
 /* The hook argument was not a usable pointer: nothing observed. */
@@ -300,7 +386,13 @@ static inline void ouc_qc3b_unseen(unsigned long long now_ns, struct ouc_qc3b_ob
     o->now_ns = now_ns;
     o->info_addr = 0;
     o->layout_ok = o->qc3b = o->witness_ok = o->charging = o->regulating = 0;
-    o->before_mv = o->cur_mv = o->fv_mv = o->delta_fv_mv = o->temp_max_cur_ma = 0;
+    o->before_mv = o->cur_mv = o->fv_mv = o->delta_fv_mv = o->temp_max_cur_ma = o->total_err = 0;
+}
+
+/* strategy_class_fg_ops_get_soc() result as a percentage, -1 when it is not one (-1 is its error). */
+static inline int ouc_qc3b_soc(int raw)
+{
+    return raw >= 0 && raw <= 100 ? raw : -1;
 }
 
 static inline void ouc_qc3b_gate(struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
@@ -374,12 +466,24 @@ static inline void ouc_qc3b_gate(struct ouc_qc3b_session *s, const struct ouc_qc
     p->reason = OUC_QC3B_R_READ_FAILED; /* until ouc_qc3b_decide() runs */
 }
 
-static inline int ouc_qc3b_readings_sane(const struct ouc_qc3b_observed *o, const struct ouc_qc3b_readings *r)
+/* The getters' values (SOC may be unknown). */
+static inline int ouc_qc3b_meter_sane(const struct ouc_qc3b_readings *r)
 {
     return r->vbus_mv >= 3000 && r->vbus_mv <= 12000 && r->ibus_ma >= 0 && r->ibus_ma <= 6000 &&
            r->vbat_mv >= 2500 && r->vbat_mv <= 5000 && r->ibat_ma >= -20000 && r->ibat_ma <= 20000 &&
-           r->ibat_vote_ma >= 0 && o->fv_mv >= 3800 && o->fv_mv <= 4800 && o->delta_fv_mv >= 0 &&
-           o->delta_fv_mv <= 500 && o->temp_max_cur_ma > 0 && o->temp_max_cur_ma <= OUC_QC3B_TEMP_CUR_MAX_MA;
+           r->ibat_vote_ma >= 0;
+}
+
+/* The driver values the battery limits come from. */
+static inline int ouc_qc3b_view_sane(const struct ouc_qc3b_observed *o)
+{
+    return o->fv_mv >= 3800 && o->fv_mv <= 4800 && o->delta_fv_mv >= 0 && o->delta_fv_mv <= 500 &&
+           o->temp_max_cur_ma > 0 && o->temp_max_cur_ma <= OUC_QC3B_TEMP_CUR_MAX_MA;
+}
+
+static inline int ouc_qc3b_readings_sane(const struct ouc_qc3b_observed *o, const struct ouc_qc3b_readings *r)
+{
+    return ouc_qc3b_meter_sane(r) && ouc_qc3b_view_sane(o);
 }
 
 /*
@@ -484,7 +588,7 @@ static inline int ouc_qc3b_up_target(int cur_mv, int vmax_mv)
 /*
  * Up-step room, leased and nothing over a limit: 0 when every limit has room
  * for the up step, else the first one that has none (OUC_QC3B_R_HOLD_*); at
- * top holds as vmax before anything else.
+ * top holds as vmax before anything else, SOC >= 85 right after vmax.
  * The order only picks the reason; any failing term holds. Power is predicted
  * from the measured VBUS one pulse higher: on device an up step at IBUS 1512
  * predicted 8632 x 2312 = 19.96 W from the target, and gave 8681 x 2381 =
@@ -499,6 +603,8 @@ static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct o
 
     if (s->at_top || !next)
         return OUC_QC3B_R_HOLD_VMAX;
+    if (r->soc_pct >= OUC_QC3B_SOC_UP_MAX) /* -1: unknown, no hold */
+        return OUC_QC3B_R_HOLD_SOC;
     if (r->ibus_ma + gain > ouc_qc3b_ibus_cap(l))
         return OUC_QC3B_R_HOLD_IBUS;
     if ((long long)(r->vbus_mv + OUC_QC3B_STEP_MV) * (r->ibus_ma + gain) >
@@ -680,6 +786,142 @@ static inline void ouc_qc3b_finish(struct ouc_qc3b_session *s, const struct ouc_
     s->reason = p->reason;
 }
 
+static inline void ouc_qc3b_plug_init(struct ouc_qc3b_plug *g)
+{
+    g->tainted = 0;
+    g->exited = 0;
+    g->err_set = 0;
+    g->trigger = OUC_QC3B_TRIG_NONE;
+    g->exits = 0;
+    g->ibat_over = 0;
+    g->ibus_over = 0;
+    g->power_over = 0;
+}
+
+/*
+ * Plug boundary, before the gate (header comment, taint): a round of another
+ * type, or after an exit a witnessed total_err the exit cannot have left,
+ * starts a new plug. Without the DT signature nothing here is trusted and the
+ * plug is kept.
+ */
+static inline void ouc_qc3b_plug_observe(struct ouc_qc3b_plug *g, const struct ouc_qc3b_observed *o)
+{
+    if (!o->layout_ok)
+        return;
+    if (!o->qc3b ||
+        (g->exited && o->witness_ok &&
+         (o->total_err == 0 || (g->err_set && o->total_err <= OUC_MCA_QC_MAX_ERR_COUNT))))
+        ouc_qc3b_plug_init(g);
+}
+
+/* A tainted plug reads in every QC3 B round, whatever the session does, for the exit triggers. */
+static inline int ouc_qc3b_plug_wants_readings(const struct ouc_qc3b_plug *g, const struct ouc_qc3b_observed *o)
+{
+    return g->tainted && o->qc3b;
+}
+
+static inline int ouc_qc3b_count(int count, int over)
+{
+    return over ? ouc_qc3b_min(count + 1, OUC_QC3B_COUNT_MAX) : 0;
+}
+
+/*
+ * Safe exit triggers (header comment), after ouc_qc3b_decide(): the
+ * OUC_QC3B_TRIG_* that makes this round exit, OUC_QC3B_TRIG_NONE to go on.
+ * Updates the in-a-row counts. Untainted plugs never exit.
+ */
+static inline int ouc_qc3b_safe_check(struct ouc_qc3b_plug *g, const struct ouc_qc3b_observed *o,
+                                      const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r,
+                                      int readings_ok)
+{
+    int view;
+
+    if (!g->tainted || !o->qc3b)
+        return OUC_QC3B_TRIG_NONE;
+    if (g->exited)
+        return OUC_QC3B_TRIG_AGAIN;
+    if (!l->active)
+        return OUC_QC3B_TRIG_LEASE; /* off, qc3b off, TTL expiry, unload: no return to base after a raise */
+    if (!readings_ok || !ouc_qc3b_meter_sane(r))
+        return OUC_QC3B_TRIG_NONE;
+    view = ouc_qc3b_view_sane(o); /* the VBAT and IBAT limits need fv, delta_fv, temp_max_cur */
+    if (view) {
+        int cap = ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma);
+
+        g->ibat_over = ouc_qc3b_count(g->ibat_over, r->ibat_ma > cap + OUC_QC3B_SAFE_IBAT_MA);
+    }
+    g->ibus_over = ouc_qc3b_count(g->ibus_over,
+                                  r->ibus_ma > ouc_mca_dt_signature[OUC_MCA_DT_QC3_IBUS] + OUC_QC3B_SAFE_IBUS_MA);
+    g->power_over = ouc_qc3b_count(g->power_over,
+                                   (long long)r->vbus_mv * r->ibus_ma > (long long)OUC_QC3B_SAFE_POWER_MW * 1000);
+    if (r->soc_pct > OUC_QC3B_SAFE_SOC)
+        return OUC_QC3B_TRIG_SOC;
+    if (view && r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_SAFE_VBAT_MV)
+        return OUC_QC3B_TRIG_VBAT;
+    if (r->vbus_mv > ouc_qc3b_vmax(l) + OUC_QC3B_VBUS_OVER_MV)
+        return OUC_QC3B_TRIG_VBUS;
+    if (g->ibat_over >= OUC_QC3B_SAFE_ROUNDS)
+        return OUC_QC3B_TRIG_IBAT;
+    if (g->ibus_over >= OUC_QC3B_SAFE_ROUNDS)
+        return OUC_QC3B_TRIG_IBUS;
+    if (g->power_over >= OUC_QC3B_SAFE_ROUNDS)
+        return OUC_QC3B_TRIG_POWER;
+    return OUC_QC3B_TRIG_NONE;
+}
+
+/* The exit round steps nothing and writes no record: stock's stop takes the adapter from here. */
+static inline void ouc_qc3b_safe_plan(struct ouc_qc3b_plan *p)
+{
+    p->reason = OUC_QC3B_R_EXITED;
+    p->target_mv = 0;
+    p->request_mv = 0;
+    p->record_mv = 0;
+}
+
+/* Records an exit; `err_set`: total_err is above 10 now (written, or already). */
+static inline void ouc_qc3b_safe_fire(struct ouc_qc3b_plug *g, int trigger, int err_set)
+{
+    g->exited = 1;
+    g->err_set = err_set;
+    g->trigger = trigger;
+    g->exits = ouc_qc3b_min(g->exits + 1, OUC_QC3B_COUNT_MAX);
+    g->ibat_over = 0;
+    g->ibus_over = 0;
+    g->power_over = 0;
+}
+
+/* After the step: an up request of ours that went out taints the plug. */
+static inline void ouc_qc3b_plug_finish(struct ouc_qc3b_plug *g, const struct ouc_qc3b_observed *o,
+                                        const struct ouc_qc3b_plan *p, int stepped)
+{
+    if (stepped && p->target_mv > o->cur_mv)
+        g->tainted = 1;
+}
+
+static inline const char *ouc_qc3b_trigger_name(int trigger)
+{
+    switch (trigger) {
+    case OUC_QC3B_TRIG_SOC:
+        return "soc";
+    case OUC_QC3B_TRIG_VBAT:
+        return "vbat";
+    case OUC_QC3B_TRIG_VBUS:
+        return "vbus";
+    case OUC_QC3B_TRIG_IBAT:
+        return "ibat";
+    case OUC_QC3B_TRIG_IBUS:
+        return "ibus";
+    case OUC_QC3B_TRIG_POWER:
+        return "power";
+    case OUC_QC3B_TRIG_LEASE:
+        return "lease end";
+    case OUC_QC3B_TRIG_AGAIN:
+        return "again";
+    default:
+        return "none";
+    }
+}
+
 /* VBUS raised above the session base (status bit OUC_ST_QC3B_ACTIVE). */
 static inline int ouc_qc3b_active(const struct ouc_qc3b_session *s, unsigned long long now)
 {
@@ -705,7 +947,7 @@ struct ouc_qc3b_log {
 struct ouc_qc3b_diag {
     int reason, cur_mv, base_mv, vmax_mv;
     int vbus_mv, ibus_ma, ibat_ma, vote_ma, temp_max_cur_ma, ibat_cap_ma;
-    int vbat_mv, fv_mv, delta_fv_mv, gain_ma, no_follow, read_fails;
+    int vbat_mv, fv_mv, delta_fv_mv, gain_ma, no_follow, read_fails, soc_pct;
 };
 
 static inline void ouc_qc3b_log_init(struct ouc_qc3b_log *g)
@@ -714,7 +956,7 @@ static inline void ouc_qc3b_log_init(struct ouc_qc3b_log *g)
     g->last_ns = 0;
 }
 
-/* Whether this round prints; records the print. `busy`: leased or above base. */
+/* Whether this round prints; records the print. `busy`: leased, above base or the plug tainted. */
 static inline int ouc_qc3b_log_due(struct ouc_qc3b_log *g, const struct ouc_qc3b_observed *o, int reason,
                                    int busy)
 {
@@ -755,17 +997,25 @@ static inline void ouc_qc3b_diag_fill(const struct ouc_qc3b_session *s, const st
     d->gain_ma = s->gain_ma;
     d->no_follow = s->no_follow;
     d->read_fails = s->read_fails;
+    d->soc_pct = r->soc_pct;
 }
 
 /*
- * Unload: worth waiting for the hook to walk back, i.e. raised, not released
- * (it would not step) and the regulation rounds (every 700 ms,
- * MCA_QUICK_CHG_FAST_INTERVAL) still coming.
+ * Unload, after it ended the lease: worth waiting while the regulation rounds
+ * (every 700 ms, MCA_QUICK_CHG_FAST_INTERVAL) still come and the next one
+ * has something to do: a tainted plug that has not exited yet exits (lease
+ * end); an untainted session raised above its base (stock's own record
+ * move) and not released walks back.
  */
-static inline int ouc_qc3b_drain_wait(const struct ouc_qc3b_session *s, unsigned long long now)
+static inline int ouc_qc3b_drain_wait(const struct ouc_qc3b_session *s, const struct ouc_qc3b_plug *g,
+                                      unsigned long long now)
 {
-    return ouc_qc3b_active(s, now) && !s->released &&
-           now - s->last_call_ns <= (unsigned long long)OUC_QC3B_EXIT_IDLE_MS * OUC_QC3B_NS_PER_MS;
+    int coming = ouc_qc3b_fresh(s, now) &&
+                 now - s->last_call_ns <= (unsigned long long)OUC_QC3B_EXIT_IDLE_MS * OUC_QC3B_NS_PER_MS;
+
+    if (g->tainted)
+        return coming && !g->exited;
+    return coming && ouc_qc3b_active(s, now) && !s->released;
 }
 
 /*

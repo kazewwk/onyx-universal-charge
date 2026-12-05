@@ -173,6 +173,12 @@ static void test_clamp_and_info(void)
     EXPECT(OUC_QC3B_R_RELEASED == 21 && OUC_QC3B_R_RELEASED <= OUC_QC3B_R_MASK &&
                ouc_qc3b_info(400, 8650, 2400, OUC_QC3B_R_RELEASED) == (20 | (173 << 8) | (96 << 16) | (21L << 24)),
            "reason 21 (released) fits the reason field");
+    EXPECT(OUC_QC3B_R_EXITED == 22 && OUC_QC3B_R_EXITED <= OUC_QC3B_R_MASK &&
+               ouc_qc3b_info(400, 8650, 2400, OUC_QC3B_R_EXITED) == (20 | (173 << 8) | (96 << 16) | (22L << 24)),
+           "reason 22 (safe exit) fits the reason field");
+    EXPECT(OUC_QC3B_R_HOLD_SOC == 23 && OUC_QC3B_R_HOLD_SOC <= OUC_QC3B_R_MASK &&
+               ouc_qc3b_info(0, 8550, 300, OUC_QC3B_R_HOLD_SOC) == ((171 << 8) | (12 << 16) | (23L << 24)),
+           "reason 23 (SOC >= 85, no up step) fits the reason field");
 }
 
 /* ouc_control() runs ouc_supported(ouc_parse(...), qc_hooked); a kind of OUC_INVALID returns -EINVAL. */
@@ -188,8 +194,8 @@ static void test_version(void)
     struct ouc_request r;
 
     EXPECT(parse("version", &r) == OUC_VERSION && cleared(&r), "version");
-    EXPECT(OUC_KPM_VERSION_CODE == 203, "KPM 0.2.3 answers 203 (major * 10000 + minor * 100 + patch)");
-    EXPECT(strcmp(OUC_KPM_VERSION_STRING, "0.2.3") == 0, "KPM_VERSION string built from the same numbers");
+    EXPECT(OUC_KPM_VERSION_CODE == 204, "KPM 0.2.4 answers 204 (major * 10000 + minor * 100 + patch)");
+    EXPECT(strcmp(OUC_KPM_VERSION_STRING, "0.2.4") == 0, "KPM_VERSION string built from the same numbers");
     EXPECT(parse("version ", &r) == OUC_INVALID && parse("versions", &r) == OUC_INVALID &&
                parse("Version", &r) == OUC_INVALID && parse("version 1", &r) == OUC_INVALID,
            "version variants rejected");

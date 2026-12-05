@@ -10,13 +10,17 @@
  *    mca_qc_quick_charge_regulation() round, step the adapter by up to 200 mV
  *    with one absolute request (protocol_class_qc_set_volt; a down step asks
  *    199 mV under its target) inside the leased VBUS, IBUS and power caps,
- *    checked against the measured VBUS, and step back to the session base
- *    when the lease ends or the module unloads; a session whose down steps
- *    VBUS does not follow is released to stock.
+ *    checked against the measured VBUS; a session whose down steps VBUS does
+ *    not follow is released to stock. Once one of our up steps went out the
+ *    plug is tainted (a raise cannot be undone on device): when the lease
+ *    ends (also on unload) or a battery / bus limit is crossed, the round
+ *    makes stock leave the charge pump for the rest of the plug (safe exit:
+ *    proc_data.total_err = 11 and a nonzero return value).
  *    Decisions live in ouc-qc3b.h, the driver layout in ouc-mca.h. If any of
  *    its symbols is missing the Buck lease still works.
  *    Each decision is logged to dmesg as "ouc: qc3b r=..." when its reason
- *    changes (at most every 2 s) and every 30 s while leased or raised.
+ *    changes (at most every 2 s) and every 30 s while leased, raised or
+ *    tainted; a safe exit as "ouc: QC3 B safe exit (...)".
  */
 #include <compiler.h>
 #include <hook.h>
@@ -83,6 +87,7 @@ static int (*cp_bus_voltage)(unsigned int role, int *mv);
 static int (*cp_bus_current)(unsigned int role, int *ma);
 static int (*fg_voltage)(int *mv);
 static int (*fg_current)(int *ua);
+static int (*fg_soc)(void); /* optional: without it no SOC up gate and no SOC exit */
 static void *(*find_votable)(const char *name);
 static int (*votable_result)(void *votable);
 /* Hook context only (the monitor work never runs twice at once). */
@@ -99,6 +104,7 @@ static unsigned int monitor_calls;
 static struct ouc_qc3b_limits qc3b_limits;
 static uint64_t qc3b_deadline_ns;
 static struct ouc_qc3b_session qc3b_session;
+static struct ouc_qc3b_plug qc3b_plug; /* safe exit, per plug (ouc-qc3b.h) */
 static unsigned int regulation_calls;
 static bool sig_ok;
 static bool hooked;
@@ -248,6 +254,7 @@ static void qc3b_view(volatile struct ouc_mca_quick_charge_info *info, struct ou
     v->fv_mv = info->qc_normal_charge_fv_max_mv;
     v->delta_fv_mv = info->smartchg_delta_fv;
     v->temp_max_cur = info->proc_data.temp_max_cur[0]; /* FG_IC_MASTER */
+    v->total_err = info->proc_data.total_err;
 }
 
 /* Once per load, so a layout that differs on the device can be fixed from dmesg. */
@@ -266,6 +273,8 @@ static int qc3b_read(struct ouc_qc3b_readings *r)
 {
     int ua = 0;
 
+    if (fg_soc)
+        r->soc_pct = ouc_qc3b_soc(fg_soc()); /* as stock reads it, Q:155 and Q:256 */
     if (!div2_single)
         div2_single = find_votable("div2_single");
     if (!div2_single)
@@ -282,26 +291,52 @@ static int qc3b_read(struct ouc_qc3b_readings *r)
  * Diagnostic dmesg line (rate limits in ouc_qc3b_log_due()). Hook context
  * only, never under state_lock; printk does not sleep.
  */
-static void qc3b_log_round(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *seen,
-                           const struct ouc_qc3b_lease *lease, const struct ouc_qc3b_readings *r, int reason)
+static void qc3b_log_round(const struct ouc_qc3b_session *s, const struct ouc_qc3b_plug *g,
+                           const struct ouc_qc3b_observed *seen, const struct ouc_qc3b_lease *lease,
+                           const struct ouc_qc3b_readings *r, int reason)
 {
     struct ouc_qc3b_diag d;
-    int busy = lease->active || (s->base_mv && s->expect_mv > s->base_mv);
+    int busy = lease->active || (s->base_mv && s->expect_mv > s->base_mv) || g->tainted;
 
     if (!ouc_qc3b_log_due(&qc3b_log, seen, reason, busy))
         return;
     ouc_qc3b_diag_fill(s, seen, lease, r, reason, &d);
     pr_info("ouc: qc3b r=%d cur=%d base=%d vmax=%d vbus=%d ibus=%d ibat=%d vote=%d tmax=%d cap=%d"
-            " vbat=%d fv=%d dfv=%d gain=%d nf=%d rf=%d\n",
+            " vbat=%d fv=%d dfv=%d gain=%d nf=%d rf=%d soc=%d plug=%d\n",
             d.reason, d.cur_mv, d.base_mv, d.vmax_mv, d.vbus_mv, d.ibus_ma, d.ibat_ma, d.vote_ma,
             d.temp_max_cur_ma, d.ibat_cap_ma, d.vbat_mv, d.fv_mv, d.delta_fv_mv, d.gain_ma, d.no_follow,
-            d.read_fails);
+            d.read_fails, d.soc_pct, g->tainted ? (g->exited ? 2 : 1) : 0);
 }
 
-/* After the stock round, in its workqueue context. Takes state_lock only to copy state in and out. */
-static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_mv, int stock_ret)
+/* Once per exit (a plug exits again only when stock regulates in it again); never under state_lock. */
+static void qc3b_log_exit(const struct ouc_qc3b_plug *g, const struct ouc_qc3b_observed *seen,
+                          const struct ouc_qc3b_lease *lease, const struct ouc_qc3b_readings *r, int readings_ok,
+                          int err_before)
+{
+    int cap = ouc_qc3b_ibat_cap(r->ibat_vote_ma, seen->temp_max_cur_ma);
+
+    if (g->err_set)
+        pr_warn("ouc: QC3 B safe exit (%s, #%d): vbus=%d ibus=%d vbat=%d ibat=%d cap=%d soc=%d fv=%d dfv=%d"
+                " vmax=%d lease=%d rd=%d total_err %d -> %d, quick charge stops until unplug\n",
+                ouc_qc3b_trigger_name(g->trigger), g->exits, r->vbus_mv, r->ibus_ma, r->vbat_mv, r->ibat_ma, cap,
+                r->soc_pct, seen->fv_mv, seen->delta_fv_mv, ouc_qc3b_vmax(lease), lease->active, readings_ok,
+                err_before, OUC_MCA_QC_MAX_ERR_COUNT + 1);
+    else
+        pr_warn("ouc: QC3 B safe exit (%s, #%d): vbus=%d ibus=%d vbat=%d ibat=%d cap=%d soc=%d fv=%d dfv=%d"
+                " vmax=%d lease=%d rd=%d total_err not written (witness), quick charge stops this round\n",
+                ouc_qc3b_trigger_name(g->trigger), g->exits, r->vbus_mv, r->ibus_ma, r->vbat_mv, r->ibat_ma, cap,
+                r->soc_pct, seen->fv_mv, seen->delta_fv_mv, ouc_qc3b_vmax(lease), lease->active, readings_ok);
+}
+
+/*
+ * After the stock round, in its workqueue context. Takes state_lock only to
+ * copy state in and out. Returns the value the regulation round reports
+ * instead of stock's (safe exit), 0 to keep stock's.
+ */
+static int qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_mv, int stock_ret)
 {
     struct ouc_qc3b_session session;
+    struct ouc_qc3b_plug plug;
     struct ouc_qc3b_lease lease;
     struct ouc_qc3b_observed seen;
     struct ouc_qc3b_readings r;
@@ -311,12 +346,16 @@ static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before
     uint64_t now;
     int readings_ok = 0;
     int stepped = 0;
+    int was_tainted, trigger;
+    int ret = 0;
 
     r.vbus_mv = r.ibus_ma = r.vbat_mv = r.ibat_ma = r.ibat_vote_ma = 0;
+    r.soc_pct = -1;
 
     flags = lock_state();
     now = mono_ns();
     session = qc3b_session;
+    plug = qc3b_plug;
     lease.active = qc3b_deadline_ns > now;
     lease.limits = ouc_qc3b_clamp(qc3b_limits);
     unlock_state(flags);
@@ -331,10 +370,35 @@ static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before
     } else {
         ouc_qc3b_unseen(now, &seen);
     }
+    was_tainted = plug.tainted;
+    ouc_qc3b_plug_observe(&plug, &seen);
+    if (was_tainted && !plug.tainted)
+        pr_info("ouc: QC3 B new plug (%s), safe exit disarmed\n", seen.qc3b ? "total_err cleared" : "not QC3 B");
     ouc_qc3b_gate(&session, &seen, &lease, &plan);
-    if (plan.need_readings) {
+    if (plan.need_readings || ouc_qc3b_plug_wants_readings(&plug, &seen))
         readings_ok = qc3b_read(&r);
+    if (plan.need_readings)
         ouc_qc3b_decide(&session, &seen, &lease, &r, readings_ok, &plan);
+    trigger = ouc_qc3b_safe_check(&plug, &seen, &lease, &r, readings_ok);
+    if (trigger) {
+        int err_before = 0, err_set = 0;
+
+        ouc_qc3b_safe_plan(&plan); /* no step, no record write this round */
+        /*
+         * Still inside the monitor work: unplug and forced stops cancel it
+         * synchronously before touching proc_data (Q:3488-3500), so the
+         * witnessed layout holds for this write.
+         */
+        if (info && seen.witness_ok) {
+            err_before = info->proc_data.total_err;
+            if (err_before <= OUC_MCA_QC_MAX_ERR_COUNT)
+                info->proc_data.total_err = OUC_MCA_QC_MAX_ERR_COUNT + 1;
+            err_set = 1;
+        }
+        ouc_qc3b_safe_fire(&plug, trigger, err_set);
+        if (!stock_ret)
+            ret = OUC_QC3B_SAFE_RET; /* a failing stock round stops quick charge already */
+        qc3b_log_exit(&plug, &seen, &lease, &r, readings_ok, err_before);
     }
     if (plan.record_mv) {
         /* VBUS did not follow our last step: record what it shows (never a step on top). */
@@ -358,14 +422,20 @@ static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before
             info->proc_data.cur_adp_volt = plan.target_mv;
     }
     ouc_qc3b_finish(&session, &seen, &plan, stepped, &r, readings_ok);
+    was_tainted = plug.tainted;
+    ouc_qc3b_plug_finish(&plug, &seen, &plan, stepped);
+    if (!was_tainted && plug.tainted)
+        pr_info("ouc: QC3 B plug raised (up step to %d mV went out), safe exit armed\n", plan.target_mv);
 
     flags = lock_state();
     qc3b_session = session;
+    qc3b_plug = plug;
     if (plan.skip)
         ++skip_count;
     unlock_state(flags);
 
-    qc3b_log_round(&session, &seen, &lease, &r, plan.reason);
+    qc3b_log_round(&session, &plug, &seen, &lease, &r, plan.reason);
+    return ret;
 }
 
 static void before_regulation(hook_fargs1_t *args, void *unused)
@@ -394,13 +464,21 @@ static void before_regulation(hook_fargs1_t *args, void *unused)
 static void after_regulation(hook_fargs1_t *args, void *unused)
 {
     unsigned long flags;
+    int ret;
 
     (void)unused;
     if (!args->local.data1)
         return;
 
-    qc3b_run((volatile struct ouc_mca_quick_charge_info *)(uintptr_t)args->local.data0,
-             (int)(uint32_t)args->local.data2, (int)args->ret);
+    ret = qc3b_run((volatile struct ouc_mca_quick_charge_info *)(uintptr_t)args->local.data0,
+                   (int)(uint32_t)args->local.data2, (int)args->ret);
+    /*
+     * Safe exit: the SDK's _transit4 runs the after callbacks on fargs and
+     * then returns fargs.ret to the caller (kernel/base/hook.c), so the
+     * monitor sees this value as the regulation result (Q:3448, Q:3452).
+     */
+    if (ret)
+        args->ret = (uint64_t)(int64_t)ret;
 
     flags = lock_state();
     --regulation_calls;
@@ -422,6 +500,7 @@ static void qc3b_install(void)
     int err;
 
     ouc_qc3b_init(&qc3b_session);
+    ouc_qc3b_plug_init(&qc3b_plug);
     ouc_qc3b_log_init(&qc3b_log);
     regulation_fn = (void *)kallsyms_lookup_name(QUICK_MODULE "mca_qc_quick_charge_regulation");
     qc_set_volt = (typeof(qc_set_volt))EXPORTED("mca_protocol_qc_class", "protocol_class_qc_set_volt");
@@ -438,6 +517,10 @@ static void qc3b_install(void)
                 !!fg_current, !!find_votable, !!votable_result);
         return;
     }
+    /* Exported next to get_voltage / get_current (mca_strategy_fg_class.c:63-70). */
+    fg_soc = (typeof(fg_soc))EXPORTED("mca_strategy_fg_class", "strategy_class_fg_ops_get_soc");
+    if (!fg_soc)
+        pr_warn("ouc: strategy_class_fg_ops_get_soc missing: no SOC up gate, no SOC safe exit\n");
 
     err = hook_wrap1(regulation_fn, before_regulation, after_regulation, NULL);
     if (err) {
@@ -593,51 +676,56 @@ static long ouc_control(const char *args, char __user *out_msg, int outlen)
     return result;
 }
 
-/* mV above the session base while the drain should keep waiting, else 0; state_lock held. */
-static int qc3b_raised_mv(uint64_t now)
-{
-    return ouc_qc3b_drain_wait(&qc3b_session, now) ? qc3b_session.expect_mv - qc3b_session.base_mv : 0;
-}
-
-/* mV above the session base of a released session (it does not walk back), else 0; state_lock held. */
-static int qc3b_released_mv(uint64_t now)
-{
-    return qc3b_session.released && ouc_qc3b_active(&qc3b_session, now) ?
-               qc3b_session.expect_mv - qc3b_session.base_mv : 0;
-}
-
 /*
  * Unload, before `stopping`: end the QC3 B lease and give the regulation hook
- * up to OUC_QC3B_EXIT_WAIT_MS to walk a raised VBUS back to the session base
- * (one step every other round). Sleeps without the lock; new qc3b leases are
- * refused meanwhile. Unplugged or stopped, rounds stop coming and the wait
- * ends 2 s after the last one; a released session is not waited for.
+ * up to OUC_QC3B_EXIT_WAIT_MS for what the lease end asks of it
+ * (ouc_qc3b_drain_wait()): a tainted plug exits in its next round, total_err
+ * 11 then stays in stock's state after the hooks are gone and keeps the
+ * charge pump closed until unplug; an untainted session above its base walks
+ * back (one step every other round). Sleeps without the lock; new qc3b
+ * leases are refused meanwhile. Unplugged or stopped, rounds stop coming and
+ * the wait ends 2 s after the last one.
  */
 static void qc3b_drain(void)
 {
+    struct ouc_qc3b_session s;
+    struct ouc_qc3b_plug g;
     unsigned long flags;
     unsigned int waited = 0;
-    int raised, released;
+    uint64_t now;
+    int wait, raised;
 
     flags = lock_state();
     qc3b_draining = true;
     qc3b_deadline_ns = 0;
-    raised = qc3b_raised_mv(mono_ns());
+    wait = ouc_qc3b_drain_wait(&qc3b_session, &qc3b_plug, mono_ns());
     unlock_state(flags);
 
-    while (raised && waited < OUC_QC3B_EXIT_WAIT_MS) {
+    while (wait && waited < OUC_QC3B_EXIT_WAIT_MS) {
         sleep_ms(OUC_QC3B_EXIT_POLL_MS);
         waited += OUC_QC3B_EXIT_POLL_MS;
         flags = lock_state();
-        raised = qc3b_raised_mv(mono_ns());
+        wait = ouc_qc3b_drain_wait(&qc3b_session, &qc3b_plug, mono_ns());
         unlock_state(flags);
     }
     flags = lock_state();
-    released = qc3b_released_mv(mono_ns());
+    now = mono_ns();
+    s = qc3b_session;
+    g = qc3b_plug;
     unlock_state(flags);
-    if (released)
+
+    raised = ouc_qc3b_active(&s, now) ? s.expect_mv - s.base_mv : 0;
+    if (g.tainted && g.exited && g.err_set)
+        pr_info("ouc: QC3 B safe exit done (%s), no quick charge until unplug\n", ouc_qc3b_trigger_name(g.trigger));
+    else if (g.tainted && g.exited)
+        pr_warn("ouc: QC3 B safe exit done (%s) without total_err, stock may reopen the charge pump\n",
+                ouc_qc3b_trigger_name(g.trigger));
+    else if (g.tainted)
+        pr_warn("ouc: QC3 B raised plug not exited after %u ms (no regulation round), unloading without it\n",
+                waited);
+    else if (raised && s.released)
         pr_warn("ouc: QC3 B released %d mV above base (down steps not followed), left to stock regulation\n",
-                released);
+                raised);
     else if (raised)
         pr_warn("ouc: QC3 B still %d mV above base after %u ms, left to stock regulation\n", raised, waited);
     else if (waited)
@@ -666,8 +754,8 @@ static long ouc_exit(void *reserved)
 
     /*
      * Keep the after hooks installed until any invocation that could have
-     * written has returned. Whatever raise qc3b_drain() could not walk back
-     * is left to the stock regulation (still within 9.5 V).
+     * written has returned. A raised plug that qc3b_drain() could not make
+     * exit (no regulation round) is left to stock (still within 9.5 V).
      */
     while (pending) {
         sleep_ms(10);

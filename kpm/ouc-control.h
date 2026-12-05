@@ -19,7 +19,7 @@
  *            they are older than 3 s), 24..29 reason of the last decision
  *            (OUC_QC3B_R_*)
  *   version  -> OUC_KPM_VERSION_CODE, major * 10000 + minor * 100 + patch
- *            (0.2.3 -> 203); answered with or without the QC3 B hook
+ *            (0.2.4 -> 204); answered with or without the QC3 B hook
  *
  * Without the QC3 B regulation hook (symbols missing or hook failed), the
  * three qc3b commands return -EINVAL, which oucd reads as "patch does not
@@ -33,7 +33,7 @@
 /* KPM version: KPM_VERSION() string and the `version` answer come from these. */
 #define OUC_KPM_MAJOR 0
 #define OUC_KPM_MINOR 2
-#define OUC_KPM_PATCH 3
+#define OUC_KPM_PATCH 4
 #define OUC_KPM_STR_(x) #x
 #define OUC_KPM_STR(x) OUC_KPM_STR_(x)
 #define OUC_KPM_VERSION_STRING \
@@ -122,6 +122,8 @@ enum {
     OUC_QC3B_R_HOLD_NO_FOLLOW = 19, /* two full up steps in a row VBUS did not follow */
     OUC_QC3B_R_RE_ANCHORED = 20,   /* 0.2.1-0.2.2 only, no longer emitted (stale record re-anchored to VBUS) */
     OUC_QC3B_R_RELEASED = 21,      /* two down steps in a row VBUS did not follow: no more steps this session */
+    OUC_QC3B_R_EXITED = 22,        /* safe exit: a raised plug left the charge pump (stock quick charge stopped) */
+    OUC_QC3B_R_HOLD_SOC = 23,      /* SOC >= 85: no up step (checked after 14, before 15) */
     OUC_QC3B_R_MASK = 0x3f,
 };
 

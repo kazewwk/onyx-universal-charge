@@ -22,6 +22,12 @@
  *    VBUS > vmax + 200) and steps back to base ignore the 2 s interval; up
  *    steps keep it. A step in round n allows the next step in round n + 2 at
  *    the earliest, so the round in between always measures the last step.
+ *  - An up step targets min(cur + 200, vmax) and needs at least 100 mV of
+ *    room (else reason 14), so an off-grid stock record (2 VBAT + delta_volt,
+ *    e.g. 8820) still reaches vmax exactly. Every up check uses that target;
+ *    the follow check (VBUS moved 100 mV its way) is the same. Down steps,
+ *    the walk back and every grid value stay on the grid through the record
+ *    they start from.
  *  - Measured VBUS is trusted over cur_adp_volt: no up step while they differ
  *    by 300 mV or more (reason 13). After a step, the next good readings must
  *    show VBUS moved 100 mV its way; else cur_adp_volt is rolled back to the
@@ -31,6 +37,18 @@
  *    rounds in a row while above base walk back to base. When only the layout
  *    witnesses fail (DT signature and QC3 B type still hold, same info), a
  *    raise of ours still walks back to base.
+ *  - Re-anchor, at most once per session: stock sets cur_adp_volt to
+ *    2 VBAT + delta_volt when it opens the path (Q:1699) and its relative QC3
+ *    pulses never update it, so the record can sit well above the real VBUS
+ *    and hold every up step (reasons 13, 14). Leased and regulating, at the
+ *    session base with no step of ours yet, no check pending and good
+ *    readings: when VBUS <= cur - 300 in two consecutive rounds that give the
+ *    same anchor ouc_qc3b_grid(VBUS, cur, 5000) (the 200 mV grid through cur,
+ *    nearest VBUS, ties down, never above cur nor below 5000), cur_adp_volt,
+ *    expect and the base become the anchor that round (reason 20, no step;
+ *    the next up step waits as after a step). Down only: a VBUS above the
+ *    record stays reason 13. A session reset (stale, type change, someone
+ *    else moving cur_adp_volt) allows it again.
  */
 
 #include "ouc-control.h"
@@ -38,6 +56,7 @@
 
 enum {
     OUC_QC3B_STEP_MV = 200,          /* one QC3 B step, MCA_QUICK_CHG_QC3B_DEFAULT_VSTEP */
+    OUC_QC3B_STEP_MIN_MV = 100,      /* an up step shortened to land on vmax is at least this */
     OUC_QC3B_INTERVAL_MS = 2000,     /* before an up step, since our last step */
     OUC_QC3B_STEP_ROUNDS = 2,        /* a step in round n allows the next one in round n + 2 */
     OUC_QC3B_STALE_MS = 10000,       /* a longer gap between calls starts a new session */
@@ -82,8 +101,11 @@ struct ouc_qc3b_session {
     int step_to_mv;
     int vbus_at_step_mv;             /* readings of the round that stepped */
     int ibus_at_step_ma;
+    int anchor_mv;                   /* re-anchor candidate of round anchor_round, 0: none */
+    int anchored;                    /* re-anchored in this session */
     unsigned int round;              /* hook rounds, wraps */
     unsigned int step_round;         /* round of the last step */
+    unsigned int anchor_round;
     unsigned long long last_step_ns; /* 0: no step in this session */
     unsigned long long last_call_ns; /* 0: never called */
     unsigned long long readings_ns;  /* last successful readings */
@@ -158,7 +180,10 @@ static inline void ouc_qc3b_reset(struct ouc_qc3b_session *s)
     s->step_to_mv = 0;
     s->vbus_at_step_mv = 0;
     s->ibus_at_step_ma = 0;
+    s->anchor_mv = 0;
+    s->anchored = 0;
     s->step_round = 0;
+    s->anchor_round = 0;
     s->last_step_ns = 0;
 }
 
@@ -256,6 +281,7 @@ static inline void ouc_qc3b_gate(struct ouc_qc3b_session *s, const struct ouc_qc
     s->expect_mv = o->cur_mv;
     if (o->cur_mv != o->before_mv) {
         s->verify = 0; /* the record is stock's now, not our step's */
+        s->anchor_mv = 0;
         p->reason = OUC_QC3B_R_STOCK_STEPPED;
         return;
     }
@@ -333,9 +359,9 @@ static inline long long ouc_qc3b_pmax_uw(const struct ouc_qc3b_lease *l)
 }
 
 /*
- * The 200 mV grid value nearest `vbus_mv` on the grid through `from_mv` (our
- * records are always base + n * 200), never above from_mv nor below the base;
- * a tie goes down.
+ * The 200 mV grid value nearest `vbus_mv` on the grid through `from_mv` (the
+ * record a step started from), never above from_mv nor below the base; a tie
+ * goes down.
  */
 static inline int ouc_qc3b_grid(int vbus_mv, int from_mv, int base_mv)
 {
@@ -368,6 +394,66 @@ static inline int ouc_qc3b_verify(struct ouc_qc3b_session *s, int cur_mv, const 
     return ouc_qc3b_grid(r->vbus_mv, s->step_from_mv, s->base_mv);
 }
 
+/*
+ * Re-anchor (header comment): returns the anchor to record this round, else
+ * 0. A qualifying round without a matching candidate from the round right
+ * before becomes the candidate; any other round clears it. Runs after the
+ * gate passed (QC3 B, witnesses, regulating, stock did not step this round).
+ */
+static inline int ouc_qc3b_reanchor(struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
+                                    const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r, int good)
+{
+    int cur = o->cur_mv;
+    int prev = s->anchor_mv;
+    int anchor;
+
+    s->anchor_mv = 0;
+    if (!l->active || !good || s->read_fails || s->verify || s->anchored || s->last_step_ns ||
+        !s->base_mv || cur != s->base_mv || r->vbus_mv > cur - OUC_QC3B_VBUS_MATCH_MV)
+        return 0;
+    anchor = ouc_qc3b_grid(r->vbus_mv, cur, OUC_QC3B_ADP_MIN_MV);
+    if (prev && prev == anchor && s->anchor_round + 1 == s->round)
+        return anchor;
+    s->anchor_mv = anchor;
+    s->anchor_round = s->round;
+    return 0;
+}
+
+/* Up target: one step, shortened to land exactly on vmax; 0 with less than 100 mV of room. */
+static inline int ouc_qc3b_up_target(int cur_mv, int vmax_mv)
+{
+    int target = ouc_qc3b_min(cur_mv + OUC_QC3B_STEP_MV, vmax_mv);
+
+    return target >= cur_mv + OUC_QC3B_STEP_MIN_MV ? target : 0;
+}
+
+/*
+ * Up-step room, leased and nothing over a limit: 0 when every limit has room
+ * for the up target, else the first one that has none (OUC_QC3B_R_HOLD_*).
+ * The order only picks the reason; any failing term holds.
+ */
+static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
+                                const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r, int cur_mv,
+                                int vmax_mv)
+{
+    int gain = s->gain_ma;
+    int next = ouc_qc3b_up_target(cur_mv, vmax_mv);
+
+    if (!next)
+        return OUC_QC3B_R_HOLD_VMAX;
+    if (r->ibus_ma + gain > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_UP_HYS_MA)
+        return OUC_QC3B_R_HOLD_IBUS;
+    if ((long long)next * (r->ibus_ma + gain) > ouc_qc3b_pmax_uw(l))
+        return OUC_QC3B_R_HOLD_POWER;
+    if (r->ibat_ma + 2 * gain >= ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma))
+        return OUC_QC3B_R_HOLD_IBAT;
+    if (r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_VBAT_UP_MARGIN_MV)
+        return OUC_QC3B_R_HOLD_VBAT;
+    if (s->no_follow >= OUC_QC3B_NO_FOLLOW_MAX)
+        return OUC_QC3B_R_HOLD_NO_FOLLOW;
+    return 0;
+}
+
 static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
                                    const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r,
                                    int readings_ok, struct ouc_qc3b_plan *p)
@@ -396,6 +482,15 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
         if (record != cur) {
             p->record_mv = record; /* no step on top of a corrected record */
             p->reason = OUC_QC3B_R_VBUS_MISMATCH;
+            return;
+        }
+    }
+    {
+        int anchor = ouc_qc3b_reanchor(s, o, l, r, good);
+
+        if (anchor) {
+            p->record_mv = anchor; /* ouc_qc3b_finish() moves the base; no step this round */
+            p->reason = OUC_QC3B_R_RE_ANCHORED;
             return;
         }
     }
@@ -432,17 +527,13 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
 
     /* Leased, nothing over a limit: one step up if every limit has room for its effect. */
     {
-        int gain, next = cur + OUC_QC3B_STEP_MV;
+        int hold;
 
         if (s->gain_ma < OUC_QC3B_GAIN_MIN_MA || s->gain_ma > OUC_QC3B_GAIN_MAX_MA)
             s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
-        gain = s->gain_ma;
-        if (s->no_follow >= OUC_QC3B_NO_FOLLOW_MAX ||
-            r->ibus_ma + gain > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_UP_HYS_MA || next > vmax ||
-            (long long)next * (r->ibus_ma + gain) > ouc_qc3b_pmax_uw(l) ||
-            r->ibat_ma + 2 * gain >= ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma) ||
-            r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_VBAT_UP_MARGIN_MV) {
-            p->reason = OUC_QC3B_R_HOLD;
+        hold = ouc_qc3b_hold(s, o, l, r, cur, vmax);
+        if (hold) {
+            p->reason = hold;
             return;
         }
         if (ouc_qc3b_abs(r->vbus_mv - cur) >= OUC_QC3B_VBUS_MATCH_MV) {
@@ -454,7 +545,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
             return;
         }
         p->reason = OUC_QC3B_R_UP;
-        p->target_mv = next;
+        p->target_mv = ouc_qc3b_up_target(cur, vmax); /* nonzero: ouc_qc3b_hold() passed */
     }
 }
 
@@ -494,8 +585,17 @@ static inline void ouc_qc3b_finish(struct ouc_qc3b_session *s, const struct ouc_
         s->ibus_ma = r->ibus_ma;
         s->readings_ns = now;
     }
-    if (p->record_mv)
+    if (p->record_mv) {
         s->expect_mv = p->record_mv;
+        if (p->reason == OUC_QC3B_R_RE_ANCHORED) {
+            s->base_mv = p->record_mv;
+            s->anchored = 1;
+            s->last_step_ns = now; /* the next up step waits as after a step */
+            s->step_round = s->round;
+        }
+    } else if (p->reason == OUC_QC3B_R_RE_ANCHORED) {
+        p->reason = OUC_QC3B_R_READ_FAILED; /* the kernel could not write the record */
+    }
     if (p->target_mv) {
         s->last_step_ns = now;
         s->step_round = s->round;
@@ -521,6 +621,77 @@ static inline void ouc_qc3b_finish(struct ouc_qc3b_session *s, const struct ouc_
 static inline int ouc_qc3b_active(const struct ouc_qc3b_session *s, unsigned long long now)
 {
     return ouc_qc3b_fresh(s, now) && s->base_mv && s->expect_mv > s->base_mv;
+}
+
+/*
+ * dmesg diagnostic line (kpm/ouc.c qc3b_log_round): printed from the hook
+ * when the reason changes (at most once per 2 s; a re-anchor always), and
+ * every 30 s while leased or above base; only while QC3 B is observed with the
+ * witnesses passing.
+ */
+enum {
+    OUC_QC3B_LOG_CHANGE_MS = 2000,
+    OUC_QC3B_LOG_HEARTBEAT_MS = 30000,
+};
+
+struct ouc_qc3b_log {
+    int reason;                      /* last printed, -1: none yet */
+    unsigned long long last_ns;      /* 0: never printed */
+};
+
+struct ouc_qc3b_diag {
+    int reason, cur_mv, base_mv, vmax_mv;
+    int vbus_mv, ibus_ma, ibat_ma, vote_ma, temp_max_cur_ma, ibat_cap_ma;
+    int vbat_mv, fv_mv, delta_fv_mv, gain_ma, no_follow, read_fails;
+};
+
+static inline void ouc_qc3b_log_init(struct ouc_qc3b_log *g)
+{
+    g->reason = -1;
+    g->last_ns = 0;
+}
+
+/* Whether this round prints; records the print. `busy`: leased or above base. */
+static inline int ouc_qc3b_log_due(struct ouc_qc3b_log *g, const struct ouc_qc3b_observed *o, int reason,
+                                   int busy)
+{
+    unsigned long long now = o->now_ns ? o->now_ns : 1;
+    int due;
+
+    if (!o->witness_ok)
+        return 0;
+    if (reason != g->reason) /* a re-anchor (once per session) always prints */
+        due = reason == OUC_QC3B_R_RE_ANCHORED || ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_CHANGE_MS);
+    else
+        due = busy && ouc_qc3b_elapsed(now, g->last_ns, OUC_QC3B_LOG_HEARTBEAT_MS);
+    if (due) {
+        g->reason = reason;
+        g->last_ns = now;
+    }
+    return due;
+}
+
+/* The values behind one round's decision; readings read 0 when none were taken. */
+static inline void ouc_qc3b_diag_fill(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
+                                      const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r,
+                                      int reason, struct ouc_qc3b_diag *d)
+{
+    d->reason = reason;
+    d->cur_mv = o->cur_mv;
+    d->base_mv = s->base_mv;
+    d->vmax_mv = ouc_qc3b_vmax(l);
+    d->vbus_mv = r->vbus_mv;
+    d->ibus_ma = r->ibus_ma;
+    d->ibat_ma = r->ibat_ma;
+    d->vote_ma = r->ibat_vote_ma;
+    d->temp_max_cur_ma = o->temp_max_cur_ma;
+    d->ibat_cap_ma = ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma);
+    d->vbat_mv = r->vbat_mv;
+    d->fv_mv = o->fv_mv;
+    d->delta_fv_mv = o->delta_fv_mv;
+    d->gain_ma = s->gain_ma;
+    d->no_follow = s->no_follow;
+    d->read_fails = s->read_fails;
 }
 
 /*

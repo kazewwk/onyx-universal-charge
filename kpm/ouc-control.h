@@ -19,7 +19,7 @@
  *            they are older than 3 s), 24..29 reason of the last decision
  *            (OUC_QC3B_R_*)
  *   version  -> OUC_KPM_VERSION_CODE, major * 10000 + minor * 100 + patch
- *            (0.2.0 -> 200); answered with or without the QC3 B hook
+ *            (0.2.1 -> 201); answered with or without the QC3 B hook
  *
  * Without the QC3 B regulation hook (symbols missing or hook failed), the
  * three qc3b commands return -EINVAL, which oucd reads as "patch does not
@@ -33,7 +33,7 @@
 /* KPM version: KPM_VERSION() string and the `version` answer come from these. */
 #define OUC_KPM_MAJOR 0
 #define OUC_KPM_MINOR 2
-#define OUC_KPM_PATCH 0
+#define OUC_KPM_PATCH 1
 #define OUC_KPM_STR_(x) #x
 #define OUC_KPM_STR(x) OUC_KPM_STR_(x)
 #define OUC_KPM_VERSION_STRING \
@@ -105,9 +105,17 @@ enum {
     OUC_QC3B_R_UP = 8,             /* stepped up */
     OUC_QC3B_R_DOWN_BUS = 9,       /* down: IBUS, power or VBUS cap */
     OUC_QC3B_R_DOWN_BATT = 10,     /* down: battery voltage or current */
-    OUC_QC3B_R_HOLD = 11,          /* hold (a limit is reached) */
+    OUC_QC3B_R_HOLD = 11,          /* hold (a limit is reached); since 0.2.1 split into 14..19, not emitted */
     OUC_QC3B_R_RETURN = 12,        /* stepping back to the base voltage */
     OUC_QC3B_R_VBUS_MISMATCH = 13, /* measured VBUS disagrees with cur_adp_volt: no up step */
+    /* hold: the first limit without room for one more step, checked in this order */
+    OUC_QC3B_R_HOLD_VMAX = 14,     /* less than 100 mV between cur_adp_volt and vmax */
+    OUC_QC3B_R_HOLD_IBUS = 15,     /* IBUS + gain > IBUS cap + 50 */
+    OUC_QC3B_R_HOLD_POWER = 16,    /* up target x (IBUS + gain) > pmax */
+    OUC_QC3B_R_HOLD_IBAT = 17,     /* IBAT + 2 gain >= IBAT cap (DT, div2_single vote, temp_max_cur) */
+    OUC_QC3B_R_HOLD_VBAT = 18,     /* VBAT >= fv - delta_fv - 80 */
+    OUC_QC3B_R_HOLD_NO_FOLLOW = 19, /* two steps in a row VBUS did not follow */
+    OUC_QC3B_R_RE_ANCHORED = 20,   /* stale high cur_adp_volt re-anchored to the measured VBUS, no step */
     OUC_QC3B_R_MASK = 0x3f,
 };
 

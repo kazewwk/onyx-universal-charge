@@ -8,11 +8,13 @@
  *    QC3 defaults written into g_buckchg_info and restored right after.
  *  - QC3 B (optional, docs/13_kpm_v2.md 2.2): after the stock
  *    mca_qc_quick_charge_regulation() round, step the adapter by one absolute
- *    200 mV request (protocol_class_qc_set_volt) inside the leased VBUS, IBUS
- *    and power caps, checked against the measured VBUS, and step back to the
- *    session base when the lease ends or the module unloads.
+ *    request of up to 200 mV (protocol_class_qc_set_volt) inside the leased
+ *    VBUS, IBUS and power caps, checked against the measured VBUS, and step
+ *    back to the session base when the lease ends or the module unloads.
  *    Decisions live in ouc-qc3b.h, the driver layout in ouc-mca.h. If any of
  *    its symbols is missing the Buck lease still works.
+ *    Each decision is logged to dmesg as "ouc: qc3b r=..." when its reason
+ *    changes (at most every 2 s) and every 30 s while leased or raised.
  */
 #include <compiler.h>
 #include <hook.h>
@@ -84,6 +86,7 @@ static int (*votable_result)(void *votable);
 /* Hook context only (the monitor work never runs twice at once). */
 static void *div2_single;
 static bool layout_logged;
+static struct ouc_qc3b_log qc3b_log;
 
 static unsigned int state_lock;
 static struct ouc_limits limits;
@@ -273,6 +276,26 @@ static int qc3b_read(struct ouc_qc3b_readings *r)
     return r->ibat_vote_ma >= 0;
 }
 
+/*
+ * Diagnostic dmesg line (rate limits in ouc_qc3b_log_due()). Hook context
+ * only, never under state_lock; printk does not sleep.
+ */
+static void qc3b_log_round(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *seen,
+                           const struct ouc_qc3b_lease *lease, const struct ouc_qc3b_readings *r, int reason)
+{
+    struct ouc_qc3b_diag d;
+    int busy = lease->active || (s->base_mv && s->expect_mv > s->base_mv);
+
+    if (!ouc_qc3b_log_due(&qc3b_log, seen, reason, busy))
+        return;
+    ouc_qc3b_diag_fill(s, seen, lease, r, reason, &d);
+    pr_info("ouc: qc3b r=%d cur=%d base=%d vmax=%d vbus=%d ibus=%d ibat=%d vote=%d tmax=%d cap=%d"
+            " vbat=%d fv=%d dfv=%d gain=%d nf=%d rf=%d\n",
+            d.reason, d.cur_mv, d.base_mv, d.vmax_mv, d.vbus_mv, d.ibus_ma, d.ibat_ma, d.vote_ma,
+            d.temp_max_cur_ma, d.ibat_cap_ma, d.vbat_mv, d.fv_mv, d.delta_fv_mv, d.gain_ma, d.no_follow,
+            d.read_fails);
+}
+
 /* After the stock round, in its workqueue context. Takes state_lock only to copy state in and out. */
 static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_mv, int stock_ret)
 {
@@ -333,6 +356,8 @@ static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before
     if (plan.skip)
         ++skip_count;
     unlock_state(flags);
+
+    qc3b_log_round(&session, &seen, &lease, &r, plan.reason);
 }
 
 static void before_regulation(hook_fargs1_t *args, void *unused)
@@ -389,6 +414,7 @@ static void qc3b_install(void)
     int err;
 
     ouc_qc3b_init(&qc3b_session);
+    ouc_qc3b_log_init(&qc3b_log);
     regulation_fn = (void *)kallsyms_lookup_name(QUICK_MODULE "mca_qc_quick_charge_regulation");
     qc_set_volt = (typeof(qc_set_volt))EXPORTED("mca_protocol_qc_class", "protocol_class_qc_set_volt");
     cp_bus_voltage = (typeof(cp_bus_voltage))EXPORTED("mca_platform_cp_class", "platform_class_cp_get_bus_voltage");

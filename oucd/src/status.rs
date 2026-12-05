@@ -5,6 +5,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::boost::Values;
 use crate::charger::Charger;
 use crate::config::{Config, Mode};
 use crate::controller::{self, Limiter, State};
@@ -19,10 +20,6 @@ pub const CSV_HEADER: &str = "ts,soc,ibat_ma,vbat_mv,power_mw,target_ma,stock_ma
 pub const HISTORY_ROWS: usize = 1800;
 pub const EVENT_ROWS: usize = 500;
 const EVENTS: &str = "/data/adb/ouc/events.log";
-const UPTIME: &str = "/proc/uptime";
-const KPM_CACHE: &str = "/data/adb/ouc/status.json";
-const KPM_PID: &str = "/data/adb/ouc/daemon.pid";
-const KPM_CONFIG: &str = "/data/adb/ouc/config";
 
 #[derive(Serialize)]
 pub struct Daemon {
@@ -81,11 +78,16 @@ pub struct Guard {
     pub sensor: Option<SensorId>,
 }
 
+// Protocol boost: KPM state from the status word, the lease oucd holds.
 #[derive(Serialize)]
 pub struct Kpm {
-    loaded: bool,
-    lease: bool,
-    tier: Option<u64>,
+    pub loaded: bool,
+    pub sig_ok: bool,
+    pub hooked: bool,
+    pub enabled: bool,
+    pub lease: bool,
+    pub values: Option<Values>,
+    pub reason: String,
 }
 
 fn process_stat(sys: &impl Sys, pid: u32) -> Option<String> {
@@ -98,36 +100,6 @@ fn process_stat(sys: &impl Sys, pid: u32) -> Option<String> {
         "Z" | "X" => None,
         _ => Some(rest.to_owned()),
     }
-}
-
-pub fn kpm(sys: &impl Sys) -> Option<Kpm> {
-    let cfg = sys.read(KPM_CONFIG)?;
-    if !cfg.lines().any(|line| line == "mode=auto") {
-        return None;
-    }
-    let pid_file = sys.read(KPM_PID)?;
-    let mut pid_fields = pid_file.split_whitespace();
-    let pid = pid_fields.next()?.parse().ok()?;
-    let start = pid_fields.next()?;
-    if pid_fields.next().is_some() || process_stat(sys, pid)?.split_whitespace().nth(19)? != start {
-        return None;
-    }
-    let uptime = sys.read(UPTIME)?;
-    let now = uptime.split_whitespace().next()?.split('.').next()?.parse::<u64>().ok()?;
-    let cached: Value = serde_json::from_str(&sys.read(KPM_CACHE)?).ok()?;
-    let stamp = cached.get("sample_uptime_s")?.as_u64()?;
-    if now.checked_sub(stamp)? >= 6 {
-        return None;
-    }
-    let kernel = cached.get("kpm");
-    Some(Kpm {
-        // v0.1 starts its sampler only after the KPM accepts a control command.
-        loaded: kernel.and_then(|field| field.get("loaded")).and_then(Value::as_bool).unwrap_or(true),
-        lease: kernel.and_then(|field| field.get("lease"))
-            .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
-            .or_else(|| cached.get("active").and_then(Value::as_bool))?,
-        tier: kernel.and_then(|field| field.get("tier")).or_else(|| cached.get("tier")).and_then(Value::as_u64),
-    })
 }
 
 #[derive(Serialize)]
@@ -146,7 +118,7 @@ pub struct Frame<'a> {
     pub bypass: Bypass,
     pub guard: Guard,
     pub overrides: &'a install::Status,
-    pub kpm: Option<Kpm>,
+    pub kpm: Kpm,
     pub events_seq: u64,
 }
 
@@ -165,7 +137,11 @@ fn empty_status(sys: &impl Sys) -> Value {
         bypass: Bypass { supported: crate::actuator::bypass_supported(sys), enabled: cfg.bypass.enabled,
             active: false, reason: "温控守护进程未运行" },
         guard: Guard { tripped: false, sensor: None }, overrides: &overrides,
-        kpm: kpm(sys), events_seq: 0,
+        kpm: Kpm {
+            loaded: false, sig_ok: false, hooked: false, enabled: cfg.boost.enabled, lease: false, values: None,
+            reason: "温控守护进程未运行".into(),
+        },
+        events_seq: 0,
     })
 }
 
@@ -362,7 +338,20 @@ mod tests {
         keys(&s["bypass"], &["supported", "enabled", "active", "reason"]);
         keys(&s["guard"], &["tripped", "sensor"]);
         keys(&s["overrides"], &["state", "files", "key", "checked_ts"]);
-        assert!(s["kpm"].is_null());
+        keys(&s["kpm"], &["loaded", "sig_ok", "hooked", "enabled", "lease", "values", "reason"]);
+        assert!(s["kpm"]["values"].is_null());
+        assert_eq!((&s["kpm"]["lease"], &s["kpm"]["enabled"]), (&json!(false), &json!(false)));
+    }
+
+    #[test]
+    fn kpm_lease_values_have_the_five_named_currents() {
+        let kpm = Kpm {
+            loaded: true, sig_ok: true, hooked: true, enabled: true, lease: true, reason: String::new(),
+            values: Some(Values { pd_in: 2000, pd_chg: 3600, qc2_in: 1600, qc2_chg: 3600, qc3_in: 2000 }),
+        };
+        let value = json!(kpm);
+        keys(&value["values"], &["pd_in", "pd_chg", "qc2_in", "qc2_chg", "qc3_in"]);
+        assert_eq!(value["values"]["qc2_in"], 1600);
     }
 
     #[test]

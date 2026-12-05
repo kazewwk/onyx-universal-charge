@@ -2,7 +2,7 @@
 use serde::Serialize;
 
 use crate::sensors::{milli, power};
-use crate::sys::{read_num, Sys};
+use crate::sys::{decimal, read_num, Sys};
 
 const USB: &str = "/sys/class/power_supply/usb";
 const QCOM: &str = "/sys/class/qcom-battery";
@@ -75,13 +75,19 @@ pub struct Charger {
     pub vbus_mv: Option<i64>,
     pub ibus_ma: Option<i64>,
     pub power_mw: Option<i64>,
+    // Any Xiaomi charger signal since plug-in (latched until unplug).
+    #[serde(skip)]
+    pub xiaomi: bool,
+    // PD only: all three authentication flags read as numbers.
+    #[serde(skip)]
+    pub auth_readable: bool,
 }
 
 impl Default for Charger {
     fn default() -> Self {
         Self {
             online: false, proto: Proto::None, label: Proto::None.label(), path: Path::None,
-            vbus_mv: None, ibus_ma: None, power_mw: None,
+            vbus_mv: None, ibus_ma: None, power_mw: None, xiaomi: false, auth_readable: false,
         }
     }
 }
@@ -119,18 +125,22 @@ impl ChargerReader {
         let ibus_ma = milli(sys, &format!("{USB}/current_now"));
         Charger {
             online, proto, label: proto.label(), path: proto.path(), vbus_mv, ibus_ma,
-            power_mw: power(vbus_mv, ibus_ma),
+            power_mw: power(vbus_mv, ibus_ma), xiaomi: self.xiaomi_seen,
+            auth_readable: proto == Proto::Pd && auth_flags().iter().all(|path| flag(sys, path).is_some()),
         }
     }
 }
 
+fn auth_flags() -> [String; 3] {
+    [format!("{AUTH}/verify_process"), format!("{AUTH}/verified"), format!("{QCOM}/pd_verifed")]
+}
+
+fn flag(sys: &impl Sys, path: &str) -> Option<u32> {
+    decimal(sys.read(path)?.trim())
+}
+
 fn xiaomi_signal(sys: &impl Sys) -> bool {
-    let flags = [
-        format!("{AUTH}/verify_process"),
-        format!("{AUTH}/verified"),
-        format!("{QCOM}/pd_verifed"),
-    ];
-    flags.iter().any(|path| read_num::<u32>(sys, path).is_some_and(|value| value > 0))
+    auth_flags().iter().any(|path| flag(sys, path).is_some_and(|value| value > 0))
         || sys.read(&format!("{AUTH}/adapter_svid")).is_some_and(|s| matches!(s.trim(), "2717" | "0x2717"))
 }
 
@@ -138,6 +148,7 @@ fn xiaomi_signal(sys: &impl Sys) -> bool {
 mod tests {
     use super::*;
     use crate::sys::FakeSys;
+    use serde_json::json;
 
     #[test]
     fn recognizes_mca_types_and_latches_xiaomi_until_unplug() {
@@ -165,5 +176,32 @@ mod tests {
         assert_eq!(reader.read(&sys).proto, Proto::None);
         sys.put(&format!("{USB}/online"), "1");
         assert_eq!(reader.read(&sys).proto, Proto::Pps);
+    }
+
+    #[test]
+    fn reports_the_xiaomi_latch_and_pd_auth_readability() {
+        let sys = FakeSys::default();
+        let mut reader = ChargerReader::default();
+        sys.put(&format!("{USB}/online"), "1");
+        sys.put(&format!("{QCOM}/real_type"), "PD");
+        for path in auth_flags() {
+            sys.put(&path, "0\n");
+        }
+        let plain = reader.read(&sys);
+        assert!(plain.auth_readable && !plain.xiaomi);
+        sys.put(&auth_flags()[1], "");
+        assert!(!reader.read(&sys).auth_readable);
+        sys.put(&auth_flags()[1], "01");
+        assert!(!reader.read(&sys).auth_readable);
+        sys.put(&auth_flags()[1], "0");
+        sys.put(&format!("{QCOM}/real_type"), "HVDCP");
+        assert!(!reader.read(&sys).auth_readable);
+        sys.put(&auth_flags()[0], "1");
+        assert!(reader.read(&sys).xiaomi);
+        sys.put(&auth_flags()[0], "0");
+        assert!(reader.read(&sys).xiaomi);
+        sys.put(&format!("{USB}/online"), "0");
+        assert!(!reader.read(&sys).xiaomi);
+        assert!(!json!(plain).as_object().unwrap().contains_key("xiaomi"));
     }
 }

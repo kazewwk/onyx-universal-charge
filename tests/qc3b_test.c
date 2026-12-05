@@ -526,6 +526,47 @@ static void test_gain(void)
     EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL, "no retry inside the interval");
 }
 
+static void test_follow(void)
+{
+    struct sim m;
+
+    /* An adapter that ignores the requests: IBUS and VBUS stay put after our steps. */
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.r.ibus_ma = 1050;
+    m.r.vbus_mv = 8320;
+    sim_after(&m, 2000);
+    EXPECT(m.s.no_follow == 1 && m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800,
+           "one unfollowed up step: still steps");
+    m.r.ibus_ma = 1099;
+    m.r.vbus_mv = 8369;
+    sim_after(&m, 2000);
+    EXPECT(m.s.no_follow == 2 && m.plan.reason == OUC_QC3B_R_HOLD && m.v.cur_adp_volt == 8800,
+           "two unfollowed up steps in a row: no more up steps");
+    m.r.ibus_ma = 500;
+    sim_after(&m, 2000);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && m.set_volt_calls == 2, "stays held for the session");
+    m.r.ibus_ma = 2500;
+    sim_after(&m, 2000);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "down steps still work");
+    m.v.adp_type = 0;
+    sim_after(&m, 700);
+    EXPECT(m.s.no_follow == 0, "a new session forgets it");
+
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.r.ibus_ma = 1050;
+    m.r.vbus_mv = 8350;
+    sim_after(&m, 2000);
+    EXPECT(m.s.no_follow == 0 && m.plan.reason == OUC_QC3B_R_UP, "VBUS rose 50 mV: followed");
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.r.ibus_ma = 1100;
+    m.r.vbus_mv = 8300;
+    sim_after(&m, 2000);
+    EXPECT(m.s.no_follow == 0 && m.plan.reason == OUC_QC3B_R_UP, "IBUS rose 100 mA: followed");
+}
+
 static void test_hard_caps(void)
 {
     struct sim m;
@@ -584,6 +625,7 @@ int main(void)
     test_return();
     test_sessions();
     test_gain();
+    test_follow();
     test_hard_caps();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");

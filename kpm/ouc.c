@@ -80,7 +80,9 @@ static int (*fg_voltage)(int *mv);
 static int (*fg_current)(int *ua);
 static void *(*find_votable)(const char *name);
 static int (*votable_result)(void *votable);
-static void *div2_single; /* hook context only (the monitor work never runs twice at once) */
+/* Hook context only (the monitor work never runs twice at once). */
+static void *div2_single;
+static bool layout_logged;
 
 static unsigned int state_lock;
 static struct ouc_limits limits;
@@ -240,6 +242,17 @@ static void qc3b_view(volatile struct ouc_mca_quick_charge_info *info, struct ou
     v->delta_fv_mv = info->smartchg_delta_fv;
 }
 
+/* Once per load, so a layout that differs on the device can be fixed from dmesg. */
+static void qc3b_log_layout(const struct ouc_mca_view *v)
+{
+    pr_warn("ouc: QC3 B layout check failed, assist idle: dt %d %d %d %d %d %d %d %d %d %d %d %d"
+            " qc=%d type=%d proto=%d mode=%d ratio=%d cp=%d adp=%d..%d/%d self=%d stop=%d flag=%d\n",
+            v->dt[0], v->dt[1], v->dt[2], v->dt[3], v->dt[4], v->dt[5], v->dt[6], v->dt[7], v->dt[8],
+            v->dt[9], v->dt[10], v->dt[11], v->is_platform_qc, v->adp_type, v->cur_protocol, v->work_mode,
+            v->ratio, v->cur_cp_mode, v->min_adp_volt, v->max_adp_volt, v->max_adp_curr,
+            v->thermal_cur_ptr == v->info_addr + OUC_MCA_OFF(thermal_cur[1]), v->stop_charging, v->charge_flag);
+}
+
 /* Sleeping reads (I2C / glink, votable mutex): never called with state_lock held. */
 static int qc3b_read(struct ouc_qc3b_readings *r)
 {
@@ -283,6 +296,10 @@ static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before
     if (info) {
         qc3b_view(info, &view);
         ouc_qc3b_observe(&view, before_mv, stock_ret, now, &seen);
+        if (!layout_logged && (!seen.layout_ok || (seen.qc3b && !seen.witness_ok))) {
+            layout_logged = true;
+            qc3b_log_layout(&view);
+        }
     } else {
         ouc_qc3b_unseen(now, &seen);
     }

@@ -29,6 +29,9 @@ enum {
     OUC_QC3B_IBUS_DOWN_HYS_MA = 100,
     OUC_QC3B_VBAT_DOWN_MARGIN_MV = 30,
     OUC_QC3B_VBAT_UP_MARGIN_MV = 80,
+    OUC_QC3B_FOLLOW_IBUS_MA = 100,   /* an up step counts as followed if IBUS rose this much */
+    OUC_QC3B_FOLLOW_VBUS_MV = 50,    /* ... or VBUS did */
+    OUC_QC3B_NO_FOLLOW_MAX = 2,      /* unfollowed up steps in a row before up stops */
     OUC_QC3B_ADP_MIN_MV = 5000,      /* set_volt floor (P:112-113) */
 };
 
@@ -46,6 +49,8 @@ struct ouc_qc3b_session {
     int gain_ma;
     int gain_pending;                /* an up step waits for its IBUS rise */
     int ibus_at_step_ma;
+    int vbus_at_step_mv;
+    int no_follow;                   /* up steps in a row that moved neither IBUS nor VBUS */
     unsigned long long last_step_ns; /* 0: no step yet */
     unsigned long long last_call_ns; /* 0: never called */
     int vbus_mv;                     /* last reading, for qc3b-info */
@@ -102,6 +107,8 @@ static inline void ouc_qc3b_reset(struct ouc_qc3b_session *s)
     s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
     s->gain_pending = 0;
     s->ibus_at_step_ma = 0;
+    s->vbus_at_step_mv = 0;
+    s->no_follow = 0;
     s->last_step_ns = 0;
 }
 
@@ -252,8 +259,12 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
     if (s->gain_ma < OUC_QC3B_GAIN_MIN_MA || s->gain_ma > OUC_QC3B_GAIN_MAX_MA)
         s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
     if (s->gain_pending) {
-        s->gain_ma = ouc_qc3b_max(OUC_QC3B_GAIN_MIN_MA,
-                                  ouc_qc3b_min(r->ibus_ma - s->ibus_at_step_ma, OUC_QC3B_GAIN_MAX_MA));
+        int rise_ma = r->ibus_ma - s->ibus_at_step_ma;
+        int rise_mv = r->vbus_mv - s->vbus_at_step_mv;
+
+        s->gain_ma = ouc_qc3b_max(OUC_QC3B_GAIN_MIN_MA, ouc_qc3b_min(rise_ma, OUC_QC3B_GAIN_MAX_MA));
+        /* An adapter that ignores the requests would only grow cur_adp_volt bookkeeping. */
+        s->no_follow = rise_ma < OUC_QC3B_FOLLOW_IBUS_MA && rise_mv < OUC_QC3B_FOLLOW_VBUS_MV ? s->no_follow + 1 : 0;
         s->gain_pending = 0;
     }
     gain = s->gain_ma;
@@ -271,7 +282,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
     }
 
     next = cur + OUC_QC3B_STEP_MV;
-    if (r->ibus_ma + gain < ibus_cap && next <= vmax &&
+    if (s->no_follow < OUC_QC3B_NO_FOLLOW_MAX && r->ibus_ma + gain < ibus_cap && next <= vmax &&
         (long long)next * (r->ibus_ma + gain) <= pmax_uw && r->ibat_ma + 2 * gain < ibat_cap &&
         r->vbat_mv < vbat_top - OUC_QC3B_VBAT_UP_MARGIN_MV) {
         p->reason = OUC_QC3B_R_UP;
@@ -309,6 +320,7 @@ static inline void ouc_qc3b_finish(struct ouc_qc3b_session *s, struct ouc_qc3b_p
             if (p->reason == OUC_QC3B_R_UP) {
                 s->gain_pending = 1;
                 s->ibus_at_step_ma = r->ibus_ma;
+                s->vbus_at_step_mv = r->vbus_mv;
             }
         } else {
             p->reason = OUC_QC3B_R_READ_FAILED;

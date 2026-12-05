@@ -158,6 +158,9 @@ static void test_clamp_and_info(void)
     EXPECT(OUC_QC3B_R_NO_LEASE == 1 && OUC_QC3B_R_SIGNATURE == 3 && OUC_QC3B_R_READ_FAILED == 7 &&
                OUC_QC3B_R_UP == 8 && OUC_QC3B_R_HOLD == 11 && OUC_QC3B_R_RETURN == 12,
            "reason codes match docs/13_kpm_v2.md");
+    EXPECT(OUC_QC3B_R_VBUS_MISMATCH == 13 && OUC_QC3B_R_VBUS_MISMATCH <= OUC_QC3B_R_MASK &&
+               ouc_qc3b_info(0, 0, 0, OUC_QC3B_R_VBUS_MISMATCH) == (13L << 24),
+           "reason 13 (VBUS disagrees with the record) fits the reason field");
 }
 
 /* ouc_control() runs ouc_supported(ouc_parse(...), qc_hooked); a kind of OUC_INVALID returns -EINVAL. */
@@ -166,6 +169,20 @@ static enum ouc_command_kind control_kind(const char *s, int qc3b_hooked)
     struct ouc_request r;
 
     return ouc_supported(parse(s, &r), qc3b_hooked);
+}
+
+static void test_version(void)
+{
+    struct ouc_request r;
+
+    EXPECT(parse("version", &r) == OUC_VERSION && cleared(&r), "version");
+    EXPECT(OUC_KPM_VERSION_CODE == 200, "KPM 0.2.0 answers 200 (major * 10000 + minor * 100 + patch)");
+    EXPECT(strcmp(OUC_KPM_VERSION_STRING, "0.2.0") == 0, "KPM_VERSION string built from the same numbers");
+    EXPECT(parse("version ", &r) == OUC_INVALID && parse("versions", &r) == OUC_INVALID &&
+               parse("Version", &r) == OUC_INVALID && parse("version 1", &r) == OUC_INVALID,
+           "version variants rejected");
+    EXPECT(control_kind("version", 0) == OUC_VERSION && control_kind("version", 1) == OUC_VERSION,
+           "version answered with or without the QC3 B hook");
 }
 
 static void test_without_qc3b_hook(void)
@@ -192,6 +209,7 @@ int main(void)
     test_qc3b();
     test_clamp_and_info();
     test_without_qc3b_hook();
+    test_version();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "PASSED", failures, failures == 1 ? "" : "s");
     return failures != 0;

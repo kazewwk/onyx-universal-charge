@@ -4,7 +4,7 @@
  * layout mirror (kpm/ouc-mca.h, whose _Static_asserts compile here too):
  *   cc -std=gnu11 -Wall -Wextra -o t tests/qc3b_test.c && ./t
  * A small simulator plays the KPM hook (kpm/ouc.c qc3b_run) against a fake
- * driver: one sim_round() is one stock regulation call.
+ * driver and adapter: one sim_round() is one stock regulation call.
  */
 #include <stdio.h>
 #include <string.h>
@@ -31,15 +31,18 @@ struct sim {
     struct ouc_qc3b_session s;
     struct ouc_qc3b_lease lease;
     struct ouc_mca_view v;          /* fake driver state */
-    struct ouc_qc3b_readings r;     /* what the getters return */
+    struct ouc_qc3b_readings r;     /* what the getters return now */
     struct ouc_qc3b_plan plan;      /* last round */
     unsigned long long now;
     int readings_ok;
     int set_volt_ok;
     int set_volt_calls;
+    int record_writes;
     int stock_ret;
     int stock_delta_mv;             /* stock changes cur_adp_volt inside the call */
     int readings_taken;
+    int follow;                     /* the adapter follows: VBUS moves with each step */
+    int ibus_per_step_ma;           /* ... and IBUS by this much per 200 mV */
 };
 
 static void sim_init(struct sim *m, int cur_mv)
@@ -67,6 +70,7 @@ static void sim_init(struct sim *m, int cur_mv)
     m->v.cur_adp_volt = cur_mv;
     m->v.fv_mv = 4480;
     m->v.delta_fv_mv = 0;
+    m->v.temp_max_cur = 6000;
 
     m->r.vbus_mv = cur_mv - 100;
     m->r.ibus_ma = 1000;
@@ -75,13 +79,16 @@ static void sim_init(struct sim *m, int cur_mv)
     m->r.ibat_vote_ma = 0;
     m->readings_ok = 1;
     m->set_volt_ok = 1;
+    m->follow = 1;
+    m->ibus_per_step_ma = 400;
     m->now = T0;
 }
 
-/* One stock regulation call with the hook around it, as kpm/ouc.c does it. */
+/* One stock regulation call with the hook around it, as kpm/ouc.c qc3b_run does it. */
 static void sim_round(struct sim *m)
 {
     struct ouc_qc3b_observed o;
+    struct ouc_qc3b_readings got = m->r;
     int before = m->v.cur_adp_volt;
     int stepped = 0, readings_ok = 0;
     unsigned int vmax = m->lease.active ? m->lease.limits.vmax_mv : 0;
@@ -93,15 +100,31 @@ static void sim_round(struct sim *m)
     if (m->plan.need_readings) {
         readings_ok = m->readings_ok;
         m->readings_taken = 1;
-        ouc_qc3b_decide(&m->s, &o, &m->lease, &m->r, readings_ok, &m->plan);
+        ouc_qc3b_decide(&m->s, &o, &m->lease, &got, readings_ok, &m->plan);
+    }
+    if (m->plan.record_mv) {
+        if (ouc_qc3b_record_safe(o.cur_mv, m->plan.record_mv) && m->v.cur_adp_volt == o.cur_mv) {
+            m->v.cur_adp_volt = m->plan.record_mv;
+            ++m->record_writes;
+        } else {
+            m->plan.record_mv = 0;
+        }
     }
     if (m->plan.target_mv && ouc_qc3b_target_safe(o.cur_mv, m->plan.target_mv, vmax)) {
         ++m->set_volt_calls;
         stepped = m->set_volt_ok;
-        if (stepped)
-            m->v.cur_adp_volt = m->plan.target_mv;
+        if (stepped) {
+            int delta = m->plan.target_mv - o.cur_mv;
+
+            if (m->follow) {
+                m->r.vbus_mv += delta;
+                m->r.ibus_ma += m->ibus_per_step_ma * delta / OUC_QC3B_STEP_MV;
+            }
+            if (m->v.cur_adp_volt == o.cur_mv)
+                m->v.cur_adp_volt = m->plan.target_mv;
+        }
     }
-    ouc_qc3b_finish(&m->s, &m->plan, stepped, m->now, &m->r, readings_ok);
+    ouc_qc3b_finish(&m->s, &o, &m->plan, stepped, &got, readings_ok);
 }
 
 static void sim_after(struct sim *m, unsigned int ms)
@@ -116,8 +139,9 @@ static void sim_prime(struct sim *m, int base_mv, int cur_mv)
     sim_init(m, cur_mv);
     m->s.base_mv = base_mv;
     m->s.expect_mv = cur_mv;
+    m->s.info_addr = INFO_ADDR;
     m->s.last_call_ns = T0 - MS(700);
-    m->r.vbus_mv = cur_mv - 100;
+    m->s.round = 10;
 }
 
 static void test_layout(void)
@@ -132,6 +156,10 @@ static void test_layout(void)
     EXPECT(OUC_MCA_OFF(thermal_cur[1]) == 1400 && OUC_MCA_OFF(proc_data.cur_adp_volt) == 1508 &&
                OUC_MCA_OFF(is_platform_qc) == 840,
            "mirror offsets (also _Static_assert'ed)");
+    EXPECT(OUC_MCA_OFF(proc_data.temp_max_cur[0]) == 1584 &&
+               OUC_MCA_OFF(proc_data.temp_max_cur[0]) > OUC_MCA_OFF(proc_data.ratio) &&
+               OUC_MCA_OFF(proc_data.temp_max_cur[0]) < OUC_MCA_OFF(proc_data.thermal_cur),
+           "temp_max_cur sits between the witnessed ratio and thermal_cur");
     m.v.dt[OUC_MCA_DT_QC3_IBUS] = 2000;
     EXPECT(!ouc_mca_dt_ok(&m.v), "one DT value off fails the signature");
     sim_init(&m, 8400);
@@ -140,6 +168,9 @@ static void test_layout(void)
     sim_init(&m, 8400);
     m.v.thermal_cur_ptr += 8;
     EXPECT(!ouc_mca_witness_ok(&m.v), "thermal_cur pointing elsewhere fails the witness");
+    ouc_qc3b_observe(&m.v, 8400, 0, T0, &o);
+    EXPECT(o.qc3b && !o.witness_ok && o.charging && !o.regulating && o.info_addr == INFO_ADDR,
+           "a failed witness still observes the charging flags");
     sim_init(&m, 8400);
     m.v.work_mode = 1;
     EXPECT(!ouc_mca_witness_ok(&m.v), "div1 work mode fails the witness");
@@ -151,7 +182,8 @@ static void test_layout(void)
     EXPECT(ouc_mca_dt_ok(&m.v) && !ouc_mca_is_qc3b(&m.v), "QC3.5 is not QC3 B");
 
     ouc_qc3b_unseen(T0, &o);
-    EXPECT(!o.layout_ok && !o.qc3b && !o.regulating && o.cur_mv == 0, "unusable pointer observes nothing");
+    EXPECT(!o.layout_ok && !o.qc3b && !o.charging && !o.regulating && o.cur_mv == 0,
+           "unusable pointer observes nothing");
 }
 
 static void test_gates(void)
@@ -179,12 +211,44 @@ static void test_gates(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && m.plan.skip && m.s.base_mv == 8400 && !m.set_volt_calls,
            "DT signature mismatch: reason 3, counted as skip, session kept, no step");
+
+    /* M2: only the witnesses fail, DT signature and QC3 B type hold. */
     sim_prime(&m, 8400, 8600);
     m.lease.active = 0;
     m.v.thermal_cur_ptr = 0;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && m.plan.skip && !m.set_volt_calls,
-           "witness mismatch blocks even the return step");
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.plan.skip && m.v.cur_adp_volt == 8400 &&
+               m.set_volt_calls == 1 && !m.readings_taken,
+           "witness mismatch: a raise of ours still walks back (reason 12, counted as skip)");
+    sim_prime(&m, 8400, 8600);
+    m.v.work_mode = 1;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400,
+           "witness mismatch while leased: walks back too, never up");
+    sim_prime(&m, 8400, 9000);
+    m.lease.active = 0;
+    m.v.thermal_cur_ptr = 0;
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 1,
+           "witness-less walk back keeps a round between steps");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8600, "... then steps again");
+    sim_prime(&m, 8400, 8600);
+    m.v.thermal_cur_ptr = 0;
+    m.v.charge_flag = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && !m.set_volt_calls, "witness mismatch, not charging: no step");
+    sim_prime(&m, 8400, 8600);
+    m.v.thermal_cur_ptr = 0;
+    m.s.info_addr = INFO_ADDR + 64;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && !m.set_volt_calls,
+           "witness mismatch on another info than the base's: no step");
+    sim_prime(&m, 8400, 8400);
+    m.v.thermal_cur_ptr = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_SIGNATURE && !m.set_volt_calls, "witness mismatch at base: no step");
 
     sim_prime(&m, 8400, 8600);
     m.v.charge_flag = 0;
@@ -215,6 +279,12 @@ static void test_gates(void)
     sim_after(&m, 700);
     EXPECT(m.s.base_mv == 8400 && m.plan.reason != OUC_QC3B_R_STOCK_STEPPED,
            "the next call continues the same session");
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.stock_delta_mv = 200;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_STOCK_STEPPED && !m.s.verify,
+           "stock moving cur_adp_volt drops the check of our last step");
 
     sim_init(&m, 8400);
     m.readings_ok = 0;
@@ -251,6 +321,18 @@ static void test_sanity(void)
     m.r.vbat_mv = 5200;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED, "VBAT 5.2 V reads as failure");
+    sim_init(&m, 8400);
+    m.v.temp_max_cur = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && !m.set_volt_calls, "temp_max_cur 0 reads as failure");
+    sim_init(&m, 8400);
+    m.v.temp_max_cur = 20001;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED, "temp_max_cur 20001 reads as failure");
+    sim_init(&m, 8400);
+    m.v.temp_max_cur = 20000;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP, "temp_max_cur 20000 is sane");
 }
 
 static void test_up_sequence(void)
@@ -260,30 +342,33 @@ static void test_up_sequence(void)
     sim_init(&m, 8400);
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8600 && m.s.base_mv == 8400 &&
-               m.set_volt_calls == 1 && m.s.expect_mv == 8600 && m.s.gain_pending && m.s.ibus_at_step_ma == 1000,
-           "first leased call: base 8400, one 200 mV step to 8600");
+               m.set_volt_calls == 1 && m.s.expect_mv == 8600 && m.s.verify && m.s.step_from_mv == 8400 &&
+               m.s.step_to_mv == 8600 && m.s.vbus_at_step_mv == 8300 && m.s.ibus_at_step_ma == 1000,
+           "first leased call: base 8400, one 200 mV step to 8600, check pending");
     EXPECT(ouc_qc3b_active(&m.s, m.now), "status ACTIVE once above base");
     EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8300, 1000, OUC_QC3B_R_UP), "qc3b-info after the step");
 
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.set_volt_calls == 1 && !m.readings_taken,
-           "700 ms later: reason 6, no readings");
-    sim_after(&m, 1299);
+    EXPECT(m.readings_taken && !m.s.verify && m.s.no_follow == 0 && m.s.gain_ma == 400,
+           "the very next round reads: VBUS +200 followed, IBUS +400 is the gain");
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.set_volt_calls == 1, "... but no step in that round (reason 6)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.readings_taken && m.set_volt_calls == 1,
+           "1400 ms after the step: up still waits for 2 s");
+    sim_after(&m, 599);
     EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.set_volt_calls == 1, "1999 ms after the step: still waiting");
-
-    m.r.ibus_ma = 1500;
-    m.r.vbus_mv = 8500;
     sim_after(&m, 1);
-    EXPECT(m.s.gain_ma == 500, "measured IBUS rise 500 mA becomes the gain");
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 2,
            "2000 ms after the step: next step to 8800");
 
-    m.r.ibus_ma = 1900;
-    m.r.vbus_mv = 8700;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.s.gain_ma == 400, "checked again, gain 400");
+    sim_after(&m, 1300);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
+           "IBUS 1800 + gain 400 <= cap + 50: step to vmax 9000");
     sim_after(&m, 2000);
-    EXPECT(m.s.gain_ma == 400 && m.plan.reason == OUC_QC3B_R_HOLD && m.v.cur_adp_volt == 8800 &&
-               m.set_volt_calls == 2,
-           "IBUS + gain reaches the cap: hold (reason 11)");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 3,
+           "at vmax: hold (reason 11)");
     EXPECT(m.s.base_mv == 8400, "base stays at the session start");
 }
 
@@ -315,6 +400,18 @@ static void test_up_limits(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9200, "same with pmax 22 W: up");
 
+    /* S2: up while IBUS + gain <= cap + 50 (down stays above cap + 100). */
+    sim_prime(&m, 8400, 8600);
+    m.lease.limits.pmax_mw = 22000;
+    m.r.ibus_ma = 1550;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP, "IBUS + gain = cap + 50: up");
+    sim_prime(&m, 8400, 8600);
+    m.lease.limits.pmax_mw = 22000;
+    m.r.ibus_ma = 1551;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "IBUS + gain = cap + 51: hold");
+
     sim_prime(&m, 8400, 8600);
     m.r.vbat_mv = 4400;
     sim_round(&m);
@@ -342,8 +439,53 @@ static void test_up_limits(void)
     m.r.ibat_ma = 3400;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD, "a vote above the DT 5000 mA is capped at 5000");
-    EXPECT(ouc_qc3b_ibat_cap(0) == 5000 && ouc_qc3b_ibat_cap(1200) == 1200 && ouc_qc3b_ibat_cap(9000) == 5000,
-           "IBAT ceiling: no vote -> DT 5000, else min(vote, 5000)");
+
+    /* M3: the temperature zone limit lowers the IBAT ceiling too. */
+    sim_prime(&m, 8400, 8600);
+    m.v.temp_max_cur = 3500;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD, "IBAT + 2 gain = temp_max_cur: hold");
+    sim_prime(&m, 8400, 8600);
+    m.v.temp_max_cur = 3501;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP, "IBAT + 2 gain below temp_max_cur: up");
+    sim_prime(&m, 8400, 8600);
+    m.v.temp_max_cur = 3000;
+    m.r.ibat_ma = 3001;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BATT && m.v.cur_adp_volt == 8400, "IBAT above temp_max_cur: down");
+    EXPECT(ouc_qc3b_ibat_cap(0, 6000) == 5000 && ouc_qc3b_ibat_cap(1200, 6000) == 1200 &&
+               ouc_qc3b_ibat_cap(9000, 6000) == 5000 && ouc_qc3b_ibat_cap(0, 3000) == 3000 &&
+               ouc_qc3b_ibat_cap(2000, 3000) == 2000 && ouc_qc3b_ibat_cap(4000, 3000) == 3000,
+           "IBAT ceiling: min(DT 5000, vote if any, temp_max_cur)");
+
+    /* I1: up only while the measured VBUS agrees with cur_adp_volt. */
+    sim_prime(&m, 8400, 8600);
+    m.r.vbus_mv = 8300;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && !m.set_volt_calls, "VBUS 300 mV under the record: reason 13");
+    sim_prime(&m, 8400, 8600);
+    m.r.vbus_mv = 8301;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP, "VBUS 299 mV under the record: up");
+    sim_prime(&m, 8400, 8600);
+    m.r.vbus_mv = 8900;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && !m.set_volt_calls, "VBUS 300 mV over the record: reason 13");
+    sim_prime(&m, 8400, 8600);
+    m.r.vbus_mv = 8899;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP, "VBUS 299 mV over the record: up");
+    sim_prime(&m, 8400, 8800);
+    m.r.vbus_mv = 8300;
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "a VBUS mismatch still steps down");
+    sim_prime(&m, 8400, 8800);
+    m.lease.active = 0;
+    m.r.vbus_mv = 8000;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8600, "a VBUS mismatch still walks back");
 }
 
 static void test_down(void)
@@ -406,37 +548,115 @@ static void test_down(void)
     m.lease.limits.vmax_mv = 8500;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "renewed with lower vmax: step down");
+
+    /* M2 */
+    sim_prime(&m, 8400, 8800);
+    m.lease.limits.vmax_mv = 8500;
+    m.readings_ok = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "cur > vmax steps down without readings");
+    sim_prime(&m, 8800, 9000);
+    m.lease.limits.vmax_mv = 8500;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8800, "base above vmax: reason 12, not 9");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 1,
+           "base above vmax, at base: reason 12, no step");
+
+    /* M1: measured VBUS over vmax + 200 */
+    sim_prime(&m, 8400, 8800);
+    m.r.vbus_mv = 9201;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "VBUS > vmax + 200: down (reason 9)");
+    sim_prime(&m, 8400, 8800);
+    m.r.vbus_mv = 9200;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && !m.set_volt_calls, "VBUS = vmax + 200: no down, no up");
+    sim_prime(&m, 8400, 8800);
+    m.lease.active = 0;
+    m.r.vbus_mv = 9701;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600,
+           "no lease, VBUS > 9500 + 200: down (reason 9)");
+    sim_prime(&m, 8400, 8800);
+    m.lease.active = 0;
+    m.r.vbus_mv = 9700;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8600, "no lease, VBUS = 9700: plain return");
+
+    /* I2: down skips the 2 s interval but keeps a round between steps. */
+    sim_init(&m, 8400);
+    sim_round(&m);
+    m.r.ibus_ma = 2500;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600 && m.s.gain_ma == 1200,
+           "overshoot right after an up step: measured, no step in that round");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 2,
+           "next round (1.4 s after the up step): down");
+
+    sim_prime(&m, 8400, 9000);
+    m.ibus_per_step_ma = 0;
+    m.r.ibus_ma = 2500;
+    sim_round(&m);
+    EXPECT(m.v.cur_adp_volt == 8800, "consecutive downs: 8800");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8800, "consecutive downs: a round between");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "consecutive downs: 8600");
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.v.cur_adp_volt == 8400 && m.set_volt_calls == 3, "consecutive downs: 8400");
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 3,
+           "consecutive downs: stop at base");
+
+    sim_prime(&m, 8400, 8800);
+    m.ibus_per_step_ma = 0;
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    m.r.ibus_ma = 1000;
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600, "after a down, up waits 2 s");
+    sim_after(&m, 600);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800, "... and steps at 2 s");
 }
 
 static void test_return(void)
 {
     struct sim m;
+    unsigned int elapsed = 0;
 
     sim_init(&m, 8400);
     sim_round(&m);
     m.lease.active = 0;
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600, "lease gone: waits out the interval");
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600 && m.readings_taken,
+           "lease gone right after a step: measured, no step in that round");
     m.readings_ok = 0;
-    sim_after(&m, 1300);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400 && !m.readings_taken,
-           "then steps back to base without readings (reason 12)");
-    sim_after(&m, 2000);
-    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 2,
-           "at base: reason 1, no further steps");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400,
+           "then steps back to base, readings or not (reason 12)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_NO_LEASE && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 2 &&
+               !m.readings_taken,
+           "at base: reason 1, no readings, no further steps");
     EXPECT(!ouc_qc3b_active(&m.s, m.now), "status ACTIVE clears at base");
 
     sim_prime(&m, 8400, 9000);
     m.lease.active = 0;
     sim_round(&m);
-    EXPECT(m.v.cur_adp_volt == 8800, "return from 9000: 8800");
-    sim_after(&m, 1999);
-    EXPECT(m.v.cur_adp_volt == 8800 && m.plan.reason == OUC_QC3B_R_INTERVAL, "return waits 2 s per step");
-    sim_after(&m, 1);
-    EXPECT(m.v.cur_adp_volt == 8600, "return: 8600");
-    sim_after(&m, 2000);
+    EXPECT(m.v.cur_adp_volt == 8800 && m.plan.reason == OUC_QC3B_R_RETURN, "return from 9000: 8800");
+    sim_after(&m, 700);
+    EXPECT(m.v.cur_adp_volt == 8800 && m.plan.reason == OUC_QC3B_R_INTERVAL, "return keeps a round between steps");
+    sim_after(&m, 700);
+    EXPECT(m.v.cur_adp_volt == 8600, "return: 8600 (no 2 s interval)");
+    sim_after(&m, 700);
+    sim_after(&m, 700);
     EXPECT(m.v.cur_adp_volt == 8400 && m.plan.reason == OUC_QC3B_R_RETURN, "return: 8400 = base");
-    sim_after(&m, 2000);
+    sim_after(&m, 700);
     EXPECT(m.set_volt_calls == 3 && m.plan.reason == OUC_QC3B_R_NO_LEASE, "three return steps in total");
 
     sim_prime(&m, 8400, 8600);
@@ -444,6 +664,57 @@ static void test_return(void)
     m.lease.limits.vmax_mv = 0;
     sim_round(&m);
     EXPECT(m.v.cur_adp_volt == 8400, "return works with the lease limits cleared");
+
+    /* I4: unload waits up to 12 s; the largest raise (base 8000, 9400) walks back well inside it. */
+    sim_prime(&m, 8000, 9400);
+    m.lease.active = 0;
+    m.ibus_per_step_ma = 0;
+    sim_round(&m);
+    while (ouc_qc3b_active(&m.s, m.now) && elapsed < 20000) {
+        sim_after(&m, 700);
+        elapsed += 700;
+    }
+    EXPECT(m.v.cur_adp_volt == 8000 && m.set_volt_calls == 7 && elapsed <= OUC_QC3B_EXIT_WAIT_MS,
+           "7 return steps from 9400 to 8000 inside the 12 s unload wait");
+    EXPECT(!ouc_qc3b_drain_wait(&m.s, m.now), "at base: unload stops waiting");
+    sim_prime(&m, 8400, 9000);
+    m.lease.active = 0;
+    sim_round(&m);
+    EXPECT(ouc_qc3b_drain_wait(&m.s, m.now + MS(2000)), "raised, rounds coming: unload waits");
+    EXPECT(!ouc_qc3b_drain_wait(&m.s, m.now + MS(2001)) && ouc_qc3b_active(&m.s, m.now + MS(2001)),
+           "no round for 2 s (unplugged, stopped): unload stops waiting");
+}
+
+static void test_read_failures(void)
+{
+    struct sim m;
+
+    /* M2: two failed reading rounds in a row while above base start the walk back. */
+    sim_prime(&m, 8400, 8800);
+    m.readings_ok = 0;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && !m.set_volt_calls && m.s.read_fails == 1,
+           "one failed reading: reason 7, no step");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8600 && m.s.read_fails == 2,
+           "two in a row above base: walk back (reason 12)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600, "walk back keeps a round between");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8400, "walk back reaches base");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && m.set_volt_calls == 2, "at base: reason 7, no step");
+    m.readings_ok = 1;
+    sim_after(&m, 700);
+    EXPECT(m.s.read_fails == 0 && m.plan.reason != OUC_QC3B_R_READ_FAILED, "readings back: normal decisions");
+
+    sim_init(&m, 8400);
+    m.readings_ok = 0;
+    sim_round(&m);
+    sim_after(&m, 700);
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && !m.set_volt_calls && m.s.read_fails == 3,
+           "failing at base: never steps");
 }
 
 static void test_sessions(void)
@@ -454,7 +725,7 @@ static void test_sessions(void)
     sim_round(&m);
     m.v.cur_adp_volt = 9000; /* stock stopped (9 V) between calls */
     sim_after(&m, 700);
-    EXPECT(m.s.base_mv == 9000 && m.plan.reason != OUC_QC3B_R_INTERVAL,
+    EXPECT(m.s.base_mv == 9000 && m.plan.reason != OUC_QC3B_R_INTERVAL && !m.s.verify,
            "someone else moved cur_adp_volt between calls: new session from the new value");
 
     sim_init(&m, 8400);
@@ -479,9 +750,33 @@ static void test_sessions(void)
     sim_round(&m);
     m.v.adp_type = 0;
     sim_after(&m, 700);
-    EXPECT(!ouc_qc3b_active(&m.s, m.now) &&
-               ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(0, 8300, 1000, OUC_QC3B_R_NOT_QC3B),
-           "type change: base cleared, report shows reason 2");
+    EXPECT(!ouc_qc3b_active(&m.s, m.now) && ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(0, 0, 0, OUC_QC3B_R_NOT_QC3B),
+           "type change: base cleared, report shows reason 2 without readings");
+}
+
+static void test_report(void)
+{
+    struct sim m;
+
+    /* M8: VBUS / IBUS only from the last round's readings, at most 3 s old. */
+    sim_init(&m, 8400);
+    sim_round(&m);
+    EXPECT(ouc_qc3b_report(&m.s, m.now + MS(3000)) == ouc_qc3b_info(200, 8300, 1000, OUC_QC3B_R_UP),
+           "readings shown for 3 s");
+    EXPECT(ouc_qc3b_report(&m.s, m.now + MS(3001)) == ouc_qc3b_info(200, 0, 0, OUC_QC3B_R_UP),
+           "older readings read as 0, the rest stays");
+    sim_after(&m, 700);
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8500, 1400, OUC_QC3B_R_INTERVAL),
+           "each reading round refreshes them");
+    m.stock_delta_mv = 200;
+    sim_after(&m, 700);
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 0, 0, OUC_QC3B_R_STOCK_STEPPED),
+           "a round without readings shows 0");
+    m.stock_delta_mv = 0;
+    m.readings_ok = 0;
+    sim_after(&m, 700);
+    EXPECT(m.readings_taken && ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 0, 0, OUC_QC3B_R_READ_FAILED),
+           "a failed reading shows 0");
 }
 
 static void test_gain(void)
@@ -489,82 +784,125 @@ static void test_gain(void)
     struct sim m;
 
     sim_init(&m, 8400);
+    m.ibus_per_step_ma = 0;
     sim_round(&m);
     m.r.ibus_ma = 1100;
-    sim_after(&m, 2000);
+    sim_after(&m, 700);
     EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA, "small IBUS rise: gain clamps to 300");
     sim_init(&m, 8400);
     sim_round(&m);
     m.r.ibus_ma = 700;
-    sim_after(&m, 2000);
+    sim_after(&m, 700);
     EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MIN_MA, "IBUS fell: gain clamps to 300");
     sim_init(&m, 8400);
     sim_round(&m);
     m.r.ibus_ma = 2900;
-    sim_after(&m, 2000);
-    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MAX_MA && m.plan.reason == OUC_QC3B_R_DOWN_BUS,
-           "big IBUS rise: gain clamps to 1200 (and the overshoot steps down)");
+    sim_after(&m, 700);
+    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_MAX_MA && m.plan.reason == OUC_QC3B_R_INTERVAL,
+           "big IBUS rise: gain clamps to 1200");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8400, "... and the overshoot steps down");
+
     sim_init(&m, 8400);
     sim_round(&m);
     m.readings_ok = 0;
-    sim_after(&m, 2000);
-    EXPECT(m.s.gain_pending, "a failed reading keeps the gain measurement pending");
+    sim_after(&m, 700);
+    EXPECT(m.s.verify, "a failed reading keeps the step check pending");
+    m.readings_ok = 1;
+    sim_after(&m, 700);
+    EXPECT(!m.s.verify && m.s.gain_ma == 400 && m.s.no_follow == 0, "the next good reading checks it");
 
     sim_prime(&m, 8400, 8600);
     m.s.gain_ma = 0;
     sim_round(&m);
-    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_INIT_MA, "an invalid gain falls back to 800");
+    EXPECT(m.s.gain_ma == OUC_QC3B_GAIN_INIT_MA && m.plan.reason == OUC_QC3B_R_UP, "an invalid gain falls back to 800");
 
     sim_init(&m, 8400);
     m.set_volt_ok = 0;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_READ_FAILED && m.v.cur_adp_volt == 8400 && m.s.expect_mv == 8400 &&
-               !m.s.gain_pending && m.s.last_step_ns == T0,
-           "set_volt failure: reason 7, cur_adp_volt untouched, interval restarts");
+               !m.s.verify && m.s.last_step_ns == T0 && m.set_volt_calls == 1,
+           "set_volt failure: reason 7, cur_adp_volt untouched, nothing to check, interval restarts");
     m.set_volt_ok = 1;
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL, "no retry inside the interval");
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.set_volt_calls == 1, "no retry in the next round");
 }
 
 static void test_follow(void)
 {
     struct sim m;
 
-    /* An adapter that ignores the requests: IBUS and VBUS stay put after our steps. */
+    /* M1: an adapter that ignores the requests; VBUS stays put after our steps. */
     sim_init(&m, 8400);
+    m.follow = 0;
     sim_round(&m);
-    m.r.ibus_ma = 1050;
-    m.r.vbus_mv = 8320;
-    sim_after(&m, 2000);
-    EXPECT(m.s.no_follow == 1 && m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800,
-           "one unfollowed up step: still steps");
-    m.r.ibus_ma = 1099;
-    m.r.vbus_mv = 8369;
-    sim_after(&m, 2000);
-    EXPECT(m.s.no_follow == 2 && m.plan.reason == OUC_QC3B_R_HOLD && m.v.cur_adp_volt == 8800,
-           "two unfollowed up steps in a row: no more up steps");
-    m.r.ibus_ma = 500;
-    sim_after(&m, 2000);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && m.set_volt_calls == 2, "stays held for the session");
-    m.r.ibus_ma = 2500;
-    sim_after(&m, 2000);
-    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "down steps still work");
-    m.v.adp_type = 0;
     sim_after(&m, 700);
-    EXPECT(m.s.no_follow == 0, "a new session forgets it");
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8400 && m.s.expect_mv == 8400 &&
+               m.record_writes == 1 && m.s.no_follow == 1 && m.set_volt_calls == 1 && !ouc_qc3b_active(&m.s, m.now),
+           "unfollowed up step: record rolled back to 8400, reason 13, counted");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8400, "then the usual 2 s wait");
+    sim_after(&m, 600);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8600 && m.set_volt_calls == 2,
+           "one unfollowed step does not stop up");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8400 && m.s.no_follow == 2,
+           "second unfollowed step rolled back too");
+    sim_after(&m, 1400);
+    sim_after(&m, 2000);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && m.set_volt_calls == 2, "two in a row: no more up steps");
+
+    sim_prime(&m, 8400, 8800);
+    m.s.no_follow = 2;
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8600, "down steps still work");
+
+    sim_prime(&m, 8400, 8600);
+    m.s.no_follow = 1;
+    sim_round(&m);
+    sim_after(&m, 700);
+    EXPECT(m.s.no_follow == 0 && m.v.cur_adp_volt == 8800, "a followed up step clears the count");
+
+    /* An unfollowed down step: the record goes back up, never above the record before it. */
+    sim_prime(&m, 8400, 8800);
+    m.follow = 0;
+    m.r.vbus_mv = 8790;
+    m.r.ibus_ma = 2401;
+    sim_round(&m);
+    EXPECT(m.v.cur_adp_volt == 8600 && m.set_volt_calls == 1, "down step to 8600");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.v.cur_adp_volt == 8800 && m.s.no_follow == 1 &&
+               m.set_volt_calls == 1,
+           "VBUS still 8790: record back to 8800, no step on top (even with IBUS over)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.set_volt_calls == 2, "next round steps down again");
 
     sim_init(&m, 8400);
+    m.follow = 0;
     sim_round(&m);
-    m.r.ibus_ma = 1050;
-    m.r.vbus_mv = 8350;
-    sim_after(&m, 2000);
-    EXPECT(m.s.no_follow == 0 && m.plan.reason == OUC_QC3B_R_UP, "VBUS rose 50 mV: followed");
+    m.r.vbus_mv = 8399;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_VBUS_MISMATCH && m.s.no_follow == 1, "VBUS +99 mV: not followed");
     sim_init(&m, 8400);
+    m.follow = 0;
     sim_round(&m);
-    m.r.ibus_ma = 1100;
-    m.r.vbus_mv = 8300;
-    sim_after(&m, 2000);
-    EXPECT(m.s.no_follow == 0 && m.plan.reason == OUC_QC3B_R_UP, "IBUS rose 100 mA: followed");
+    m.r.vbus_mv = 8400;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.s.no_follow == 0 && m.v.cur_adp_volt == 8600,
+           "VBUS +100 mV: followed");
+
+    EXPECT(ouc_qc3b_grid(8500, 8800, 8000) == 8400 && ouc_qc3b_grid(8550, 8800, 8000) == 8600 &&
+               ouc_qc3b_grid(8701, 8800, 8000) == 8800,
+           "rollback grid: nearest 200 mV value");
+    EXPECT(ouc_qc3b_grid(8700, 8800, 8000) == 8600, "rollback grid: a tie goes down");
+    EXPECT(ouc_qc3b_grid(9000, 8800, 8000) == 8800, "rollback grid: never above the record before the step");
+    EXPECT(ouc_qc3b_grid(7000, 8800, 8400) == 8400 && ouc_qc3b_grid(3000, 5400, 0) == 5000,
+           "rollback grid: never below base or 5000");
+    EXPECT(ouc_qc3b_record_safe(8600, 8400) && ouc_qc3b_record_safe(8600, 8800) &&
+               !ouc_qc3b_record_safe(8600, 8801) && !ouc_qc3b_record_safe(5200, 4800) &&
+               !ouc_qc3b_record_safe(9400, 9600),
+           "record write check: 5000..9500, at most one step above cur");
 }
 
 static void test_hard_caps(void)
@@ -579,6 +917,11 @@ static void test_hard_caps(void)
     m.r.ibus_ma = 500;
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_HOLD && !m.set_volt_calls, "VBUS never above 9500");
+    sim_prime(&m, 8400, 9000);
+    m.lease.limits.vmax_mv = 12000;
+    m.r.vbus_mv = 9701;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8800, "measured VBUS over 9700: down");
     sim_prime(&m, 8400, 9000);
     m.lease.limits.ibus_ma = 4000;
     m.lease.limits.pmax_mw = 22000;
@@ -623,7 +966,9 @@ int main(void)
     test_up_limits();
     test_down();
     test_return();
+    test_read_failures();
     test_sessions();
+    test_report();
     test_gain();
     test_follow();
     test_hard_caps();

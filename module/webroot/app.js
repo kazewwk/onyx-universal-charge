@@ -120,7 +120,11 @@ function amps(ma, digits) {
   return a.toFixed(digits !== undefined ? digits : Math.abs(a) < 10 ? 2 : 1) + " A";
 }
 function deg(c, digits = 1) { return Number.isFinite(c) ? c.toFixed(digits) + " ℃" : "—"; }
-function setText(id, text) { const el = $(id); if (el) el.textContent = text === undefined || text === null || text === "" ? "—" : text; }
+function setText(id, text) {
+  const el = $(id);
+  const t = text === undefined || text === null || text === "" ? "—" : String(text);
+  if (el && el.textContent !== t) el.textContent = t; // unchanged text stays quiet for aria-live
+}
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function icon(id) { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#" + id); s.appendChild(u); return s; }
 function deepCopy(o) { return JSON.parse(JSON.stringify(o)); }
@@ -236,7 +240,8 @@ function paintOverview(s) {
   const pathEl = $("h-path");
   pathEl.hidden = !online;
   const q = s.kpm && s.kpm.qc3b;
-  pathEl.textContent = q && q.active && q.delta_mv ? pathName + " · 升压 +" + q.delta_mv + " mV" : pathName;
+  pathEl.textContent = !(q && q.active) ? pathName
+    : Number.isFinite(q.delta_mv) && q.delta_mv > 0 ? pathName + " · 升压 +" + q.delta_mv + " mV" : pathName + " · 升压中";
   $("h-proto").className = "chip" + (online ? " accent" : "");
   const soc = Number.isFinite(b.soc) ? b.soc : 0;
   setText("h-soc", Number.isFinite(b.soc) ? String(b.soc) : "—");
@@ -248,7 +253,8 @@ function paintOverview(s) {
   const chip = $("s-chip");
   chip.className = "chip " + st.cls;
   chip.querySelector("use").setAttribute("href", "#" + st.icon);
-  chip.querySelector("span").textContent = st.text;
+  const chipText = chip.querySelector("span");
+  if (chipText.textContent !== st.text) chipText.textContent = st.text; // aria-live: announce changes only
   const lim = LIMITER_NAME[c.limiter] || "";
   const limText = lim && ["regulating", "holding", "full", "guard"].includes(s.state)
     ? "限制因素：" + lim + (Number.isFinite(c.headroom_c) && s.state !== "guard" && c.limiter !== "soc" && c.limiter !== "max" && c.limiter !== "envelope" ? " · 余量 " + c.headroom_c.toFixed(1) + " ℃" : "")
@@ -647,6 +653,8 @@ function paintBoost(s) {
   let text = "—";
   if (k && !k.enabled) text = "未启用";
   else if (k && !k.loaded) text = "内核补丁未加载";
+  else if (k && k.outdated) text = "内核补丁版本过旧，重启手机后加载新版";
+  else if (k && k.hooked === null) text = "内核补丁状态读取失败，本轮不做修改";
   else if (k && !k.hooked) text = "内核补丁未挂钩（签名不符，不做任何修改）";
   else if (k && k.lease) text = k.reason || "正在提升";
   else if (k) text = k.reason || "未提升";
@@ -691,7 +699,7 @@ function paintQc3b(k) {
   const q = k && k.qc3b;
   if (!q) { live.textContent = "仅在插入 QC3 B 类充电器时工作"; live.classList.remove("on"); return; }
   const parts = [];
-  if (q.active) parts.push("已抬高 +" + (q.delta_mv || 0) + " mV");
+  if (q.active) parts.push(Number.isFinite(q.delta_mv) && q.delta_mv > 0 ? "已抬高 +" + q.delta_mv + " mV" : "升压中");
   if (Number.isFinite(q.vbus_mv) && q.vbus_mv > 0) parts.push("VBUS " + (q.vbus_mv / 1000).toFixed(2) + " V");
   if (Number.isFinite(q.ibus_ma) && q.ibus_ma > 0) parts.push("IBUS " + (q.ibus_ma / 1000).toFixed(2) + " A");
   parts.push(q.reason || (q.lease ? "升压待命" : "未升压"));
@@ -723,6 +731,21 @@ function paintEvents() {
   }
 }
 
+// KPM version is major*10000 + minor*100 + patch (200 = 0.2.0), or a string.
+function kpmVersion(v) {
+  if (typeof v === "string" && v) return "v" + v.replace(/^v/, "");
+  if (!Number.isInteger(v) || v <= 0) return "";
+  return "v" + Math.floor(v / 10000) + "." + (Math.floor(v / 100) % 100) + "." + (v % 100);
+}
+
+function kpmState(k) {
+  if (!k) return "—";
+  if (!k.loaded) return "未加载";
+  const v = kpmVersion(k.version);
+  const state = k.outdated ? "版本过旧，重启后更新" : k.hooked === null ? "状态读取失败" : k.hooked ? "已挂钩" : "未挂钩（签名不符）";
+  return v ? state + " · " + v : state;
+}
+
 function paintDiag(s) {
   const host = $("diag");
   const d = s.daemon || {}, o = s.overrides || {}, sc = s.scene || {};
@@ -734,7 +757,7 @@ function paintDiag(s) {
     ["兜底曲线", (ovName || "—") + (Number.isFinite(o.files) ? " · " + o.files + " 个文件" : "")],
     ["原厂温控档位", s.control && Number.isFinite(s.control.stock_level) ? String(s.control.stock_level) : "—"],
     ["mi_thermald 场景", Number.isFinite(sc.sconfig) ? String(sc.sconfig) : "—"],
-    ["Buck 提升补丁", s.kpm ? (s.kpm.loaded ? "已加载" : "未加载") : "—"],
+    ["内核补丁", kpmState(s.kpm)],
   ];
   host.textContent = "";
   for (const [k, v] of items) {
@@ -753,13 +776,16 @@ async function poll() {
   try {
     s = await ctl("status");
   } catch (e) {
+    app.pollFails = (app.pollFails || 0) + 1;
     $("conn").className = "chip conn critical";
     $("conn").textContent = "未连接";
     banner("error", "读不到守护进程状态：" + e.message);
     return;
   }
   app.status = s;
+  app.pollFails = 0;
   const stopped = s.daemon && s.daemon.state === "stopped";
+  app.pollSlow = stopped;
   $("conn").className = "chip conn " + (app.demo ? "accent" : stopped ? "serious" : "good");
   $("conn").textContent = app.demo ? "演示数据" : stopped ? "守护进程未运行" : "实时";
   if (app.demo) banner("demo", "当前在电脑浏览器里预览，数据是模拟的。在 SukiSU 模块页打开才是真实数据。");
@@ -774,6 +800,23 @@ async function poll() {
   if (app.tab === "log") paintDiag(s);
   paintBoost(s);
   if (s.events_seq !== app.eventsSeq) { app.eventsSeq = s.events_seq; if (app.tab === "log") loadEvents(); }
+}
+
+// One status call at a time: the next one is scheduled when the last returns,
+// every second, every 3 s while the daemon is stopped, backing off to 15 s
+// while the device does not answer. Coming back to the page polls at once.
+let pollTimer = 0, polling = false;
+async function pollLoop() {
+  clearTimeout(pollTimer);
+  if (polling) return;
+  polling = true;
+  try {
+    if (!document.hidden) await poll();
+  } finally {
+    polling = false;
+  }
+  const delay = app.pollFails ? Math.min(1000 * 2 ** app.pollFails, 15000) : app.pollSlow ? 3000 : 1000;
+  pollTimer = setTimeout(pollLoop, delay);
 }
 
 function showTab(name) {
@@ -851,8 +894,8 @@ async function main() {
     app.rows = parseHistory(await ctl("history", "1800"));
   } catch (e) { /* history is optional */ }
   loadConfig().catch(() => {});
-  await poll();
-  setInterval(() => { if (!document.hidden) poll(); }, 1000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollLoop(); });
+  await pollLoop();
 }
 
 main();

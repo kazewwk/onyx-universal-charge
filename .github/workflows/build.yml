@@ -2,7 +2,8 @@ name: Build OUC
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'v0.*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -25,15 +26,25 @@ jobs:
           path: .kp-sdk
           persist-credentials: false
 
-      - name: Install the arm64 compiler and Zip
+      - name: Read the module version
+        id: ver
+        run: |
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install the arm64 compiler, Zip, dash and mksh
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu zip dash
+          sudo apt-get install -y gcc-aarch64-linux-gnu zip dash mksh
 
+      # Android's /system/bin/sh is mksh; the module scripts also run the
+      # action summary tests under it and under dash.
       - name: Host checks (shell helpers, syntax, forbidden patterns)
         run: |
           bash tests/host_check.sh static
           bash tests/host_check.sh
+          OUC_TEST_SH=mksh bash tests/host_check.sh
 
       - name: KPM control parser test (host gcc)
         run: |
@@ -64,13 +75,13 @@ jobs:
       - name: Build and package
         run: OUCD_BIN=oucd/target/aarch64-linux-android/release/oucd bash scripts/build.sh .kp-sdk
 
-      - name: Upload OUC v0.3.0
+      - name: Upload OUC ${{ steps.ver.outputs.version }}
         uses: actions/upload-artifact@v4.6.2
         with:
-          name: ouc-v0.4.0
+          name: ouc-${{ steps.ver.outputs.version }}
           if-no-files-found: error
           path: |
             dist/ouc.kpm
-            dist/ouc-v0.4.0.zip
+            dist/ouc-${{ steps.ver.outputs.version }}.zip
             dist/SHA256SUMS
             oucd/Cargo.lock

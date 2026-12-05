@@ -17,22 +17,10 @@ elif [ -s "$OUC_DIR/thermal_installed.list" ]; then
     fi
 fi
 
-if IFS= read -r supervisor_pid 2>/dev/null < "$OUC_DIR/oucd-supervisor.pid" &&
-    ouc_uint "$supervisor_pid" && [ "$supervisor_pid" -gt 1 ] && ouc_proc_start "$supervisor_pid" &&
-    tr '\000' '\n' 2>/dev/null < "$OUC_PROC/$supervisor_pid/cmdline" |
-        grep -qFx "$OUC_MODULE/bin/oucd-supervisor.sh"; then
-    supervisor_start=$proc_start
-    kill -TERM "$supervisor_pid" 2>/dev/null || :
-    tries=0
-    while ouc_proc_start "$supervisor_pid" && [ "$proc_start" = "$supervisor_start" ]; do
-        if [ "$tries" -ge 6 ]; then
-            restored=0
-            break
-        fi
-        sleep 1
-        tries=$((tries + 1))
-    done
-fi
+# The watchdog first, so it cannot start the supervisor again; a watchdog left
+# behind exits on its own once the module directory is gone.
+ouc_stop_pidfile "$OUC_DIR/watchdog.pid" "$OUC_MODULE/bin/ouc-watchdog.sh" || :
+ouc_stop_pidfile "$OUC_DIR/oucd-supervisor.pid" "$OUC_MODULE/bin/oucd-supervisor.sh" || restored=0
 
 # The KPM restores stock values on lease expiry anyway; say so explicitly and
 # unload it.

@@ -25,7 +25,7 @@
 <header class="top">
   <div class="top-row">
     <div class="brand"><svg><use href="#i-bolt"/></svg>OUC 充电优化 <small id="version"></small></div>
-    <span id="conn" class="chip conn">连接中…</span>
+    <span id="conn" class="chip conn" role="status" aria-live="polite">连接中…</span>
   </div>
   <nav class="tabs" role="tablist" aria-label="页面">
     <button class="tab" role="tab" data-tab="overview" aria-selected="true">概览</button>
@@ -37,7 +37,7 @@
 </header>
 
 <main>
-  <div id="banner" class="banner" hidden></div>
+  <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
 
   <!-- 概览 -->
   <section class="view" id="view-overview">
@@ -56,7 +56,7 @@
 
     <div class="card">
       <div class="state-row">
-        <span class="chip" id="s-chip"><svg><use href="#i-dot"/></svg><span>—</span></span>
+        <span class="chip" id="s-chip" role="status" aria-live="polite"><svg><use href="#i-dot"/></svg><span>—</span></span>
         <span class="muted small" id="s-limiter"></span>
       </div>
       <p class="reason" id="s-reason">—</p>
@@ -193,11 +193,11 @@
       <p class="sub">关闭电池充电、保留输入，由充电器直接供电。功率受输入限流约束（PD 9 V 约 14 W），游戏负载更高时电池会补足。</p>
       <div class="row" style="padding:6px 0">
         <div class="grow"><div class="title">启用</div></div>
-        <label class="switch"><input type="checkbox" data-key="bypass.enabled"><span></span></label>
+        <label class="switch"><input type="checkbox" data-key="bypass.enabled" aria-label="启用旁路供电"><span></span></label>
       </div>
       <div class="row" style="padding:6px 0">
         <div class="grow"><div class="title">仅游戏场景</div><div class="desc">关闭后，满足电量条件就一直旁路</div></div>
-        <label class="switch"><input type="checkbox" data-key="bypass.only_game"><span></span></label>
+        <label class="switch"><input type="checkbox" data-key="bypass.only_game" aria-label="旁路供电仅在游戏场景"><span></span></label>
       </div>
       <div id="bypass-fields"></div>
     </div>
@@ -206,22 +206,22 @@
       <h2>第三方快充提升</h2>
       <p class="sub">把第三方充电器的电流提到协议允许的上限：不超过充电器声明的能力和硬件额定，温控照常在它下方调节。小米快充和 PPS 原厂已是满额，不受这里影响。</p>
       <div class="row" style="padding:6px 0">
-        <div class="grow"><div class="title">启用</div><div class="desc" id="boost-desc">—</div></div>
-        <label class="switch"><input type="checkbox" data-key="boost.enabled"><span></span></label>
+        <div class="grow"><div class="title">启用</div><div class="desc" id="boost-desc" aria-live="polite">—</div></div>
+        <label class="switch"><input type="checkbox" data-key="boost.enabled" aria-label="启用第三方快充提升" aria-describedby="boost-desc"><span></span></label>
       </div>
 
       <div class="group-title">Buck 通路 · 电压由协议固定</div>
       <div class="row" style="padding:6px 0">
         <div class="grow"><div class="title">PD 固定档</div><div class="desc">只用 9 V 档。12 V 及以上会触发本机 10 V 电感保护和 14 V 输入过压，不提供</div></div>
-        <label class="switch"><input type="checkbox" data-key="boost.pd"><span></span></label>
+        <label class="switch"><input type="checkbox" data-key="boost.pd" aria-label="提升 PD 固定档"><span></span></label>
       </div>
       <div class="row" style="padding:6px 0">
         <div class="grow"><div class="title">QC2</div><div class="desc">9 V，18 W 级</div></div>
-        <label class="switch"><input type="checkbox" data-key="boost.qc2"><span></span></label>
+        <label class="switch"><input type="checkbox" data-key="boost.qc2" aria-label="提升 QC2"><span></span></label>
       </div>
       <div class="row" style="padding:6px 0">
         <div class="grow"><div class="title">QC3 A 类</div><div class="desc">9 V，18 W 级</div></div>
-        <label class="switch"><input type="checkbox" data-key="boost.qc3"><span></span></label>
+        <label class="switch"><input type="checkbox" data-key="boost.qc3" aria-label="提升 QC3 A 类"><span></span></label>
       </div>
       <div id="boost-fields"></div>
 
@@ -229,7 +229,7 @@
         <div class="group-title">电荷泵通路 · QC3 B 类升压</div>
         <div class="row" style="padding:6px 0">
           <div class="grow"><div class="title">QC3 B 类升压</div><div class="desc">原厂往上调电压不生效时，由内核补丁每 2 秒升 200 mV，直到充电器电流或功率到上限；离开条件时退回原电压</div></div>
-          <label class="switch"><input type="checkbox" data-key="boost.qc3b"><span></span></label>
+          <label class="switch"><input type="checkbox" data-key="boost.qc3b" aria-label="QC3 B 类升压" aria-describedby="qc3b-live"><span></span></label>
         </div>
         <div class="field">
           <div class="field-head"><label>电压上限</label><output class="num" id="qc3b-vout">—</output></div>

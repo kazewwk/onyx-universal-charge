@@ -390,7 +390,8 @@ mod tests {
                     disabled: false, charger: Charger::default(), batt_c: Some(30.0),
                     state: State::Regulating, leased: false, boosted_at: None,
                 },
-                cfg: Config::default().set(&["boost.enabled=1"]).unwrap(),
+                // The QC3 B assist is off by default; these tests cover it switched on.
+                cfg: Config::default().set(&["boost.enabled=1", "boost.qc3b=1"]).unwrap(),
             };
             plug.plug(proto);
             plug

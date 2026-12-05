@@ -213,10 +213,14 @@ impl Default for Config {
                 enabled: false, pd: true, qc2: true, qc3: true,
                 pd_in_ma: PD_IN[1], pd_chg_ma: CHG_MA[1], qc2_in_ma: QC2_IN_DEFAULT, qc2_chg_ma: CHG_MA[1],
                 qc3_in_ma: QC3_IN[1],
+                // Off until there is a safe exit: down requests never move VBUS, so a
+                // raise cannot be undone (docs/13 §5.4). A file without the key takes
+                // this default through the overlay in load_origin.
+                qc3b: false,
                 // Stock records 2·VBAT + 300 mV on QC3 B (9.1 V at 4.41 V), so 9.0 V
                 // would stop the assist from stepping above VBAT 4.35 V; 9.5 V is stock's
                 // own QC adapter maximum.
-                qc3b: true, qc3b_vmax_mv: QC3B_VMAX[2], qc3b_ibus_ma: 2300,
+                qc3b_vmax_mv: QC3B_VMAX[2], qc3b_ibus_ma: 2300,
             },
         }
     }
@@ -537,7 +541,7 @@ mod tests {
         let raised = Config::default().set(&["boost.pd_in_ma=2999", "boost.qc2_chg_ma=3601"]).unwrap().boost;
         assert_eq!((raised.pd_in_ma, raised.qc2_chg_ma), (2999, 3601));
         let d = Config::default().boost;
-        assert!(!d.enabled && d.pd && d.qc2 && d.qc3 && d.qc3b);
+        assert!(!d.enabled && d.pd && d.qc2 && d.qc3 && !d.qc3b);
         assert_eq!((d.pd_in_ma, d.pd_chg_ma, d.qc2_in_ma, d.qc2_chg_ma, d.qc3_in_ma), (3000, 4000, 1800, 4000, 2000));
         assert_eq!((d.qc3b_vmax_mv, d.qc3b_ibus_ma), (9500, 2300));
         assert_eq!(limits()["boost"], json!({
@@ -582,7 +586,7 @@ mod tests {
         assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (3000, 4000, 1800, 4000, 2000));
         // Everything else is kept; the qc3b fields take their defaults.
         assert_eq!((cfg.mode, b.enabled, b.pd, b.qc2, b.qc3), (Mode::Aggressive, true, true, false, true));
-        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (true, 9500, 2300));
+        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9500, 2300));
         // Saved with the qc3b fields it is a 0.4 file: no second lift.
         cfg.save(&sys).unwrap();
         let (cfg, origin) = Config::load_origin(&sys).unwrap();
@@ -625,6 +629,22 @@ mod tests {
     }
 
     #[test]
+    fn qc3b_is_off_unless_the_file_turns_it_on() {
+        let sys = FakeSys::default();
+        assert!(!Config::load(&sys).unwrap().boost.qc3b);
+        // No qc3b key: the default, whatever else the file sets.
+        for text in [r#"{"v":3}"#, r#"{"v":3,"boost":{"enabled":true,"qc3b_vmax_mv":9000}}"#, r#"{"v":2}"#] {
+            sys.put(FILE, text);
+            assert!(!Config::load(&sys).unwrap().boost.qc3b, "{text}");
+        }
+        sys.put(FILE, br#"{"v":3,"boost":{"enabled":true,"qc3b":true}}"#);
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!((origin, cfg.boost.qc3b), (Origin::Current, true));
+        cfg.save(&sys).unwrap();
+        assert!(Config::load(&sys).unwrap().boost.qc3b);
+    }
+
+    #[test]
     fn v2_file_loads_with_boost_defaults_and_saves_as_v3() {
         let sys = FakeSys::default();
         sys.put(FILE, br#"{"v":2,"mode":"balanced","cooler":"off"}"#);
@@ -633,7 +653,7 @@ mod tests {
         cfg.save(&sys).unwrap();
         let saved: Value = serde_json::from_slice(&sys.read_bytes(FILE).unwrap()).unwrap();
         assert_eq!((saved["v"].as_u64(), saved["boost"]["pd_in_ma"].as_u64()), (Some(3), Some(3000)));
-        assert_eq!((&saved["boost"]["qc3b"], &saved["boost"]["qc3b_vmax_mv"]), (&json!(true), &json!(9500)));
+        assert_eq!((&saved["boost"]["qc3b"], &saved["boost"]["qc3b_vmax_mv"]), (&json!(false), &json!(9500)));
         assert_eq!(Config::load_origin(&sys).unwrap().1, Origin::Current);
         assert_eq!(Config::load_origin(&FakeSys::default()).unwrap().1, Origin::Default);
     }
@@ -648,7 +668,7 @@ mod tests {
         assert!(b.enabled && b.pd && !b.qc2 && b.qc3);
         assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (1500, 3300, 1400, 3300, 1500));
         // v0.1 had no QC3 class B assist: the 0.4 defaults apply.
-        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (true, 9500, 2300));
+        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9500, 2300));
         cfg.save(&sys).unwrap();
         assert!(sys.exists(LEGACY));
         // Saved as v3: the old file no longer applies, even after a reset.

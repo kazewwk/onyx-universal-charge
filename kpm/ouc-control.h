@@ -15,7 +15,11 @@
  *   skips    -> number of hook calls skipped on signature/pointer mismatch
  *   qc3b-info -> non-negative word, see ouc_qc3b_info(): bits 0..7 assist
  *            delta (cur - base) / 20 mV, 8..15 last VBUS / 50 mV, 16..23 last
- *            IBUS / 25 mA, 24..29 reason of the last decision (OUC_QC3B_R_*)
+ *            IBUS / 25 mA (both 0 when the last round took no readings or
+ *            they are older than 3 s), 24..29 reason of the last decision
+ *            (OUC_QC3B_R_*)
+ *   version  -> OUC_KPM_VERSION_CODE, major * 10000 + minor * 100 + patch
+ *            (0.2.0 -> 200); answered with or without the QC3 B hook
  *
  * Without the QC3 B regulation hook (symbols missing or hook failed), the
  * three qc3b commands return -EINVAL, which oucd reads as "patch does not
@@ -26,6 +30,16 @@
  * userspace can only lower them.
  */
 
+/* KPM version: KPM_VERSION() string and the `version` answer come from these. */
+#define OUC_KPM_MAJOR 0
+#define OUC_KPM_MINOR 2
+#define OUC_KPM_PATCH 0
+#define OUC_KPM_STR_(x) #x
+#define OUC_KPM_STR(x) OUC_KPM_STR_(x)
+#define OUC_KPM_VERSION_STRING \
+    OUC_KPM_STR(OUC_KPM_MAJOR) "." OUC_KPM_STR(OUC_KPM_MINOR) "." OUC_KPM_STR(OUC_KPM_PATCH)
+#define OUC_KPM_VERSION_CODE (OUC_KPM_MAJOR * 10000 + OUC_KPM_MINOR * 100 + OUC_KPM_PATCH)
+
 enum ouc_command_kind {
     OUC_INVALID,
     OUC_LEASE,
@@ -35,6 +49,7 @@ enum ouc_command_kind {
     OUC_QC3B,
     OUC_QC3B_OFF,
     OUC_QC3B_INFO,
+    OUC_VERSION,
 };
 
 enum {
@@ -85,13 +100,14 @@ enum {
     OUC_QC3B_R_SIGNATURE = 3,      /* DT signature or layout witness mismatch */
     OUC_QC3B_R_NOT_REGULATING = 4, /* charge pump path not regulating */
     OUC_QC3B_R_STOCK_STEPPED = 5,  /* stock changed cur_adp_volt this call */
-    OUC_QC3B_R_INTERVAL = 6,       /* less than 2 s since our last step */
+    OUC_QC3B_R_INTERVAL = 6,       /* too soon after our last step (2 s up, next round but one down) */
     OUC_QC3B_R_READ_FAILED = 7,    /* reading or set_volt failed */
     OUC_QC3B_R_UP = 8,             /* stepped up */
     OUC_QC3B_R_DOWN_BUS = 9,       /* down: IBUS, power or VBUS cap */
     OUC_QC3B_R_DOWN_BATT = 10,     /* down: battery voltage or current */
     OUC_QC3B_R_HOLD = 11,          /* hold (a limit is reached) */
     OUC_QC3B_R_RETURN = 12,        /* stepping back to the base voltage */
+    OUC_QC3B_R_VBUS_MISMATCH = 13, /* measured VBUS disagrees with cur_adp_volt: no up step */
     OUC_QC3B_R_MASK = 0x3f,
 };
 
@@ -238,6 +254,8 @@ static inline enum ouc_command_kind ouc_parse(const char *input, struct ouc_requ
         return OUC_QC3B_OFF;
     if (ouc_equal(input, "qc3b-info"))
         return OUC_QC3B_INFO;
+    if (ouc_equal(input, "version"))
+        return OUC_VERSION;
 
     if (ouc_prefix(&input, "qc3b")) {
         if (!ouc_values(input, values, OUC_QC3B_VALUES) ||

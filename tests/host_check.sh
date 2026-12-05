@@ -18,6 +18,10 @@ if [[ ${1:-} = static ]]; then
         for file in "${module_scripts[@]}"; do dash -n "$file"; done
         printf 'dash -n OK  all module shell files\n'
     fi
+    if command -v mksh >/dev/null; then
+        for file in "${module_scripts[@]}"; do mksh -n "$file"; done
+        printf 'mksh -n OK  all module shell files\n'
+    fi
 
     # Read-only telemetry can name these nodes. Shell redirections and voters
     # using them are forbidden, including paths built with a directory variable.
@@ -53,6 +57,9 @@ fi
 # Since v0.3 the charging policy is Rust (oucd unit tests). These cover what
 # the remaining shell does: helpers, process checks and the action summary.
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ouc-host.XXXXXX")
+# OUC_TEST_SH=mksh runs the action summary and the process helpers under that
+# shell too (Android's /system/bin/sh is mksh).
+test_sh=${OUC_TEST_SH:-sh}
 trap 'rm -rf -- "$test_dir"' EXIT
 OUC_MODULE=module
 . module/bin/ouc-common.sh
@@ -77,6 +84,20 @@ check 'proc start with parens in name' ouc_proc_start 4242
 check 'proc start value' test "$proc_start" = 777
 printf '4242 (sh) Z 1 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n' > "$OUC_PROC/4242/stat"
 check 'zombie is not running' not ouc_proc_start 4242
+printf '4242 (sh) S 1 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 778 0 0\n' > "$OUC_PROC/4242/stat"
+mkdir -p "$test_dir/mod/bin"
+: > "$test_dir/mod/bin/ouc-watchdog.sh"
+printf '/system/bin/sh\000%s\000' "$test_dir/mod/bin/../bin/ouc-watchdog.sh" > "$OUC_PROC/4242/cmdline"
+check 'pid runs script spelt through bin/..' ouc_pid_runs 4242 "$test_dir/mod/bin/ouc-watchdog.sh"
+check "process helpers under $test_sh" "$test_sh" -c '. module/bin/ouc-common.sh; OUC_PROC=$1
+    ouc_proc_start 4242 && [ "$proc_start" = 778 ] && ouc_pid_runs 4242 "$2" && ! ouc_uint 012' \
+    sh "$OUC_PROC" "$test_dir/mod/bin/ouc-watchdog.sh"
+check 'pid runs: other script' not ouc_pid_runs 4242 "$test_dir/mod/bin/oucd-supervisor.sh"
+check 'pid runs: pid 1 never' not ouc_pid_runs 1 "$test_dir/mod/bin/ouc-watchdog.sh"
+printf '4242\n' > "$OUC_DIR/stale.pid"
+printf '/system/bin/sh\000/elsewhere/other.sh\000' > "$OUC_PROC/4242/cmdline"
+check 'stop pidfile leaves a foreign pid alone' ouc_stop_pidfile "$OUC_DIR/stale.pid" "$test_dir/mod/bin/ouc-watchdog.sh"
+check 'stop pidfile: missing file is fine' ouc_stop_pidfile "$OUC_DIR/none.pid" "$test_dir/mod/bin/ouc-watchdog.sh"
 if command -v flock >/dev/null 2>&1; then
     check 'no supervisor when the lock is free' not ouc_supervisor_running
     exec 4>>"$OUC_DIR/oucd-supervisor.lock"
@@ -91,20 +112,40 @@ cp module/action.sh "$summary_dir/"
 cp module/bin/ouc-common.sh "$summary_dir/bin/"
 cat > "$summary_dir/bin/oucd" <<'JSON'
 #!/bin/sh
+[ "$2" = summary ] && exit 1
 echo '{"charger":{"label":"PD","power_mw":18500},"control":{"limiter":"max"},"kpm":{"enabled":true,"loaded":true,"lease":true,"values":{"pd_in":2000},"reason":"PD 固定档"},"bypass":{"reason":"旁路供电未启用"},"state":"full","ts":1}'
 JSON
 chmod +x "$summary_dir/bin/oucd"
-out=$(sh "$summary_dir/action.sh")
+out=$("$test_sh" "$summary_dir/action.sh")
 check 'action summary: state' grep -qF '智能温控 场景电流上限 · 输入功率 18500 mW' <<<"$out"
 check 'action summary: boost' grep -qFx '快充提升 正在提升 · PD 固定档' <<<"$out"
 
 # v0.4: keys come sorted, so kpm.qc3b sits before kpm.reason.
 cat > "$summary_dir/bin/oucd" <<'JSON'
 #!/bin/sh
+[ "$2" = summary ] && exit 1
 echo '{"charger":{"label":"QC3 B 类","power_mw":19800},"control":{"limiter":"none"},"kpm":{"enabled":true,"hooked":true,"lease":false,"loaded":true,"qc3b":{"active":true,"delta_mv":600,"ibus_ma":2280,"lease":true,"reason":"已到上限，保持","vbus_mv":9080},"reason":"QC3 B 类走电荷泵，由 QC3 B 类升压处理","sig_ok":true,"values":null},"state":"full","ts":1}'
 JSON
-out=$(sh "$summary_dir/action.sh")
+out=$("$test_sh" "$summary_dir/action.sh")
 check 'action summary: boost skips qc3b' grep -qFx '快充提升 未提升 · QC3 B 类走电荷泵，由 QC3 B 类升压处理' <<<"$out"
 check 'action summary: qc3b line' grep -qFx 'QC3 B 升压 已抬高 600 mV · 已到上限，保持' <<<"$out"
+
+# Assisting before oucd started: no delta known.
+cat > "$summary_dir/bin/oucd" <<'JSON'
+#!/bin/sh
+[ "$2" = summary ] && exit 1
+echo '{"kpm":{"lease":false,"qc3b":{"active":true,"delta_mv":null,"ibus_ma":null,"lease":true,"reason":"升压","vbus_mv":null},"reason":"r"},"state":"full","ts":1}'
+JSON
+out=$("$test_sh" "$summary_dir/action.sh")
+check 'action summary: null delta' grep -qFx 'QC3 B 升压 已抬高 — mV · 升压' <<<"$out"
+
+# oucd 0.4: `ctl summary` lines are printed as they are.
+cat > "$summary_dir/bin/oucd" <<'JSON'
+#!/bin/sh
+[ "$2" = summary ] && { printf '智能温控 待机 · 输入功率 — · 限制因素 —\n快充提升 未提升 · 未充电\n'; exit 0; }
+echo '{"state":"broken"}'
+JSON
+out=$("$test_sh" "$summary_dir/action.sh")
+check 'action summary: ctl summary used' test "$out" = "$(printf '智能温控 待机 · 输入功率 — · 限制因素 —\n快充提升 未提升 · 未充电')"
 
 printf '\n%d shell checks passed\n' "$pass"

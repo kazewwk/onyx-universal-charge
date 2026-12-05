@@ -32,7 +32,12 @@ cp -- "$OUCD_BIN" "$staging/module/bin/oucd"
 cp -- "$repo/kpm/ouc.kpm" "$staging/ouc.kpm"
 cp -- "$staging/ouc.kpm" "$staging/module/ouc.kpm"
 chmod 0755 "$staging/module/"*.sh "$staging/module/bin/"*.sh "$staging/module/etc/"*.sh "$staging/module/bin/oucd"
-zip_name=ouc-v0.4.0.zip
+version=$(sed -n 's/^version=//p' "$repo/module/module.prop")
+if [[ ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf 'bad version in module.prop: %s\n' "$version" >&2
+    exit 1
+fi
+zip_name=ouc-$version.zip
 
 (
     cd -- "$staging/module"

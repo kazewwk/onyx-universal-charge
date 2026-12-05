@@ -85,6 +85,33 @@ ouc_proc_start() {
     case $proc_start in ''|*[!0-9]*) return 1 ;; esac
 }
 
+# True when shell process $1 runs script $2. The path in argv[1] may be spelt
+# differently (the watchdog starts the supervisor through bin/..), so both
+# sides are resolved first.
+ouc_pid_runs() {
+    local want arg
+    ouc_uint "$1" && [ "$1" -gt 1 ] && ouc_proc_start "$1" || return 1
+    want=$(readlink -f "$2" 2>/dev/null) && [ -n "$want" ] || return 1
+    arg=$(tr '\000' '\n' 2>/dev/null < "$OUC_PROC/$1/cmdline" | sed -n 2p)
+    [ -n "$arg" ] && [ "$(readlink -f "$arg" 2>/dev/null)" = "$want" ]
+}
+
+# Stops the script whose pid file is $1 if it still runs $2: TERM, then up to
+# 6 s for it to go. Returns 1 only if it is still running.
+ouc_stop_pidfile() {
+    local pid start tries=0
+    IFS= read -r pid 2>/dev/null < "$1" || return 0
+    ouc_pid_runs "$pid" "$2" || return 0
+    start=$proc_start
+    kill -TERM "$pid" 2>/dev/null || :
+    while ouc_proc_start "$pid" && [ "$proc_start" = "$start" ]; do
+        [ "$tries" -lt 6 ] || return 1
+        sleep 1
+        tries=$((tries + 1))
+    done
+    return 0
+}
+
 # The supervisor holds this lock for its whole life; taking it here (and
 # dropping it at once) means no supervisor is running.
 ouc_supervisor_running() {
@@ -104,14 +131,16 @@ ouc_log() {
 # (uid_*/pid_*), process group and oom_score_adj. Clearing the app from
 # recents makes ActivityManager kill that cgroup and process group, and the
 # cached-app freezer freezes it. The daemon scripts re-exec through setsid
-# (new process group) and call this to move into the root cgroups and reset
-# the OOM score, so only an explicit stop ends them.
+# (new process group) and call this to move into the root cgroups and set the
+# OOM score to -800 (oucd inherits it), so only an explicit stop ends them and
+# memory pressure takes apps first. Not -1000: a runaway daemon must still be
+# killable.
 ouc_detach() {
     local procs
     for procs in "$OUC_SYS/fs/cgroup/cgroup.procs" "${OUC_ACCT:-/acct}/cgroup.procs"; do
         [ -f "$procs" ] || continue
         echo "$$" > "$procs" 2>/dev/null || :  # ouc-allow: cgroup-detach
     done
-    echo 0 > "$OUC_PROC/$$/oom_score_adj" 2>/dev/null || :  # ouc-allow: cgroup-detach
+    echo -800 > "$OUC_PROC/$$/oom_score_adj" 2>/dev/null || :  # ouc-allow: cgroup-detach
     return 0
 }

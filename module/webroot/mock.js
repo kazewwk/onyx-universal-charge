@@ -30,6 +30,10 @@
   };
   const config = JSON.parse(JSON.stringify(DEFAULTS));
   const QC3B = /[?&]qc3b(&|$)/.test(location.search);
+  // ?kpmnull: assisting since before oucd started (delta unknown) and a failed
+  // KPM status read; ?kpmold: an older ouc.kpm still loaded.
+  const KPMNULL = /[?&]kpmnull(&|$)/.test(location.search);
+  const KPMOLD = /[?&]kpmold(&|$)/.test(location.search);
   const LABEL = { batt: "电池", conn: "USB 接口", chg: "充电芯片", skin: "机身" };
 
   // Illustrative stock curve (skin temp -> max battery current), demo only.
@@ -184,8 +188,8 @@
       bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
       guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
       overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
-      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: true, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
-        qc3b: QC3B && config.boost.qc3b ? { lease: true, active: true, delta_mv: 600, vbus_mv: 9080, ibus_ma: 2280, reason: "已到充电器电流上限，保持" } : { lease: false, active: false, delta_mv: 0, vbus_mv: 0, ibus_ma: 0, reason: QC3B ? "QC3 B 类升压已关闭" : "非 QC3 B 类充电器" } },
+      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: KPMNULL ? null : true, version: 200, outdated: KPMOLD, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
+        qc3b: QC3B && config.boost.qc3b ? { lease: true, active: true, delta_mv: KPMNULL ? null : 600, vbus_mv: KPMNULL ? null : 9080, ibus_ma: KPMNULL ? null : 2280, reason: "已到充电器电流上限，保持" } : { lease: false, active: false, delta_mv: 0, vbus_mv: 0, ibus_ma: 0, reason: QC3B ? "QC3 B 类升压已关闭" : "非 QC3 B 类充电器" } },
       events_seq: s.seq,
     };
   }

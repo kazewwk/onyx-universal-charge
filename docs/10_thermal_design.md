@@ -308,10 +308,10 @@ MCA 没有真正的有线旁路：`smart_bypass` 只是一个限流器，而且�
 | 情况 | 处理 |
 |---|---|
 | 开机 | `/data/adb/post-fs-data.d/ouc-thermal-guard.sh`（模块安装时放置，不依赖模块脚本是否运行）：模块目录不存在或有 `disable` / `remove` 标志时，删除登记过的覆盖文件、删除自身。之后 mi_thermald 按原厂启动 |
-| 服务启动 | `service.sh` 等开机完成，启动监护循环运行 `oucd run`；同时按原逻辑启动 v0.1 的 KPM 守护进程 |
-| 守护进程异常退出 | 监护循环先执行 `oucd release`（撤销三类投票），再按 5 s、15 s、60 s 退避重启；10 分钟内退出 5 次则执行 `oucd restore` 并停止重启 |
+| 服务启动 | `service.sh` 等开机完成，启动监护进程（运行 `oucd run`）和看门狗。两者都经 `setsid` 脱离、移到根 cgroup、OOM 分数 −800（`oucd` 继承），后台清理不会结束它们（v0.3 起 KPM 租约也由 `oucd` 管理） |
+| 守护进程异常退出 | 监护循环先执行 `oucd release`（撤销三类投票），再按 5 s、15 s、60 s 退避重启；10 分钟内退出 5 次则执行 `oucd restore` 并停止重启；看门狗每 30 s 检查：监护进程不在就重启它（放弃后不重启）；`oucd` 进程活着但状态时间戳连续 6 次检查（3 分钟清醒时间，深睡眠不计）不动，视为卡死，结束它交给监护循环按崩溃处理 |
 | 管理器里停用 / 标记卸载 | `oucd` 每轮检查 `disable` / `remove` 标志：出现即撤投票、撤 L1、进入 `disabled`；标志消失后自动恢复 |
-| 卸载 | `uninstall.sh`：`oucd restore`，删除覆盖文件、`post-fs-data.d` 脚本、`/data/adb/ouc` |
+| 卸载 | `uninstall.sh`：`oucd restore`，先停看门狗再停监护进程，撤销并卸载内核补丁，删除覆盖文件、`post-fs-data.d` 脚本、`/data/adb/ouc` |
 | 手动 | WebUI「恢复原厂」= `oucd ctl restore`；命令行 `oucd restore` |
 | 最后手段 | SukiSU 安全模式（开机按音量下键）禁用所有模块；下次开机 `ouc-thermal-guard.sh` 清掉覆盖文件 |
 

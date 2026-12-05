@@ -4,7 +4,12 @@
 OUC_MODULE=${0%/*}
 . "$OUC_MODULE/bin/ouc-common.sh"
 
-if [ -x "$OUC_MODULE/bin/oucd" ] && oucd_status=$("$OUC_MODULE/bin/oucd" ctl status); then
+# oucd 0.4 prints these lines itself (`ctl summary`); the parsing below is the
+# fallback for a daemon binary without it.
+if [ -x "$OUC_MODULE/bin/oucd" ] && oucd_summary=$("$OUC_MODULE/bin/oucd" ctl summary 2>/dev/null) &&
+    [ -n "$oucd_summary" ]; then
+    printf '%s\n' "$oucd_summary"
+elif [ -x "$OUC_MODULE/bin/oucd" ] && oucd_status=$("$OUC_MODULE/bin/oucd" ctl status); then
     # ctl status serializes the top-level state directly before the timestamp.
     oucd_state=$(printf '%s\n' "$oucd_status" | sed -n 's/.*"state":"\([^"]*\)","ts":[0-9].*/\1/p')
     oucd_power=$(printf '%s\n' "$oucd_status" | sed -n 's/.*"charger":{[^}]*"power_mw":\([-0-9][0-9]*\)[,}].*/\1/p')
@@ -62,6 +67,7 @@ if [ -x "$OUC_MODULE/bin/oucd" ] && oucd_status=$("$OUC_MODULE/bin/oucd" ctl sta
             qc3b_lease=${qc3b_lease%%,*}
             qc3b_delta=${qc3b_part#*\"delta_mv\":}
             qc3b_delta=${qc3b_delta%%,*}
+            case $qc3b_delta in ''|*[!0-9]*) qc3b_delta='—' ;; esac
             qc3b_reason=${qc3b_part#*\"reason\":\"}
             qc3b_reason=${qc3b_reason%%\"*}
             if [ "$qc3b_active" = true ]; then

@@ -49,16 +49,31 @@ echo $$ > "$BASE/running.pid"
 [ -f "$HERE/../chglog.sh" ] && CHGLOG=$HERE/../chglog.sh || CHGLOG=/data/local/tmp/ouc/chglog.sh
 [ -f "$CHGLOG" ] && setsid sh "$CHGLOG" "$DUR" 1 < /dev/null > "$OUT/chglog.out" 2>&1 &
 
+# Xiaomi PD authentication (stock batterysecret drives these; we only read).
+AUTH=/sys/class/xm_power/typec/strategy_pd_auth
+echo "uptime,is_pd_adapter,adapter_svid,adapter_id,verify_process,verified,current_state,current_pr,pd_verifed" > "$OUT/pd_auth.csv"
+rd() { v=; read -r v < "$1" 2>/dev/null; v=${v//,/;}; }
+
 n=0
 while [ "$n" -lt "$DUR" ] && [ ! -e "$BASE/STOP" ]; do
     read -r up _ < /proc/uptime
     printf '{"uptime":%s,"status":%s}\n' "$up" "$("$OUCD" ctl status 2>/dev/null || echo null)" >> "$OUT/status.jsonl"
+    line=$up
+    for f in $AUTH/is_pd_adapter $AUTH/adapter_svid $AUTH/adapter_id $AUTH/verify_process $AUTH/verified \
+             $AUTH/current_state $AUTH/current_pr /sys/class/qcom-battery/pd_verifed; do
+        rd "$f"; line="$line,$v"
+    done
+    echo "$line" >> "$OUT/pd_auth.csv"
     n=$((n + 1))
     sleep 1
 done
 
 touch /data/local/tmp/ouc/chglog/STOP 2>/dev/null
 "$OUCD" ctl events 200 > "$OUT/events.json" 2>&1
+# Did batterysecret try, and was it denied?
+dmesg 2>/dev/null | grep -iE 'avc.*batterysecret|batterysecret|real_type changed|pd verified|verify_process' > "$OUT/auth_dmesg.txt"
+logcat -d -b all 2>/dev/null | grep -iE 'batterysecret|pd_auth|verify' | tail -n 400 > "$OUT/auth_logcat.txt"
+cat /sys/class/xm_power/charge_log/dump_log_buff 2>/dev/null | grep -iE 'cmd:|verified|verify_process|real_type' > "$OUT/auth_mca_log.txt"
 echo "end_samples=$n stopped_by=$([ -e "$BASE/STOP" ] && echo STOP || echo duration)" >> "$OUT/meta.txt"
 chmod -R a+rX "$OUT"
 rm -f "$BASE/running.pid"

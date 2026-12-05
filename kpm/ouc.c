@@ -2,6 +2,16 @@
 /*
  * Uses the SukiSU KernelPatch SDK (GPL-2.0-or-later headers).
  * SukiSU-Nova/SukiSU_KernelPatch_patch@1c5b608916357ac86a94cc736e235db1fac4a29d
+ *
+ * Two lease-scoped hooks (commands in ouc-control.h):
+ *  - Buck: strategy_buckchg_monitor_workfunc runs with the leased PD / QC2 /
+ *    QC3 defaults written into g_buckchg_info and restored right after.
+ *  - QC3 B (optional, docs/13_kpm_v2.md 2.2): after the stock
+ *    mca_qc_quick_charge_regulation() round, step the adapter by one absolute
+ *    200 mV request (protocol_class_qc_set_volt) inside the leased VBUS, IBUS
+ *    and power caps, and step back to the session base when the lease ends.
+ *    Decisions live in ouc-qc3b.h, the driver layout in ouc-mca.h. If any of
+ *    its symbols is missing the Buck lease still works.
  */
 #include <compiler.h>
 #include <hook.h>
@@ -13,15 +23,19 @@
 #include <linux/printk.h>
 
 #include "ouc-control.h"
+#include "ouc-qc3b.h"
 
 KPM_NAME("ouc");
-KPM_VERSION("0.1.0");
+KPM_VERSION("0.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("OUC contributors");
-KPM_DESCRIPTION("Lease-scoped fixed PD, QC2 and QC3 Buck current defaults for onyx");
+KPM_DESCRIPTION("Lease-scoped fixed PD, QC2 and QC3 Buck current defaults and QC3 B charge pump assist for onyx");
 
 #define BUCK_MODULE "mca_strategy_buckchg:"
+#define QUICK_MODULE "mca_strategy_quickchg:"
 #define NS_PER_MS 1000000ULL
+#define QC_PORT 0 /* TYPEC_PORT_0 */
+#define CP_MASTER 0 /* CP_ROLE_MASTER */
 
 enum {
     SIGNATURE_COUNT = 23,
@@ -57,14 +71,32 @@ static uint64_t (*mono_ns)(void);
 static void (*sleep_ms)(unsigned int);
 static void (*sync_tasks)(void);
 
+/* QC3 B: exported MCA class functions plus the static regulation round. */
+static void *regulation_fn;
+static int (*qc_set_volt)(unsigned int port, int mv);
+static int (*cp_bus_voltage)(unsigned int role, int *mv);
+static int (*cp_bus_current)(unsigned int role, int *ma);
+static int (*fg_voltage)(int *mv);
+static int (*fg_current)(int *ua);
+static void *(*find_votable)(const char *name);
+static int (*votable_result)(void *votable);
+/* Hook context only (the monitor work never runs twice at once). */
+static void *div2_single;
+static bool layout_logged;
+
 static unsigned int state_lock;
 static struct ouc_limits limits;
 static uint64_t deadline_ns;
 static uint64_t apply_count;
 static uint64_t skip_count;
 static unsigned int monitor_calls;
+static struct ouc_qc3b_limits qc3b_limits;
+static uint64_t qc3b_deadline_ns;
+static struct ouc_qc3b_session qc3b_session;
+static unsigned int regulation_calls;
 static bool sig_ok;
 static bool hooked;
+static bool qc_hooked;
 static bool stopping;
 
 /* Private ARM64 lock, following the SDK's IRQ-masked fallback in kp_spinlock.c. */
@@ -186,6 +218,191 @@ static void after_monitor(hook_fargs1_t *args, void *unused)
     unlock_state(flags);
 }
 
+static void qc3b_view(volatile struct ouc_mca_quick_charge_info *info, struct ouc_mca_view *v)
+{
+    unsigned int i;
+
+    v->info_addr = (unsigned long)(uintptr_t)info;
+    v->thermal_cur_ptr = (unsigned long)(uintptr_t)info->proc_data.thermal_cur;
+    for (i = 0; i < OUC_MCA_DT_COUNT; ++i)
+        v->dt[i] = info->qc_dt[i];
+    v->is_platform_qc = info->is_platform_qc;
+    v->adp_type = info->proc_data.adp_type;
+    v->charge_flag = info->proc_data.charge_flag;
+    v->cur_protocol = info->proc_data.cur_protocol;
+    v->work_mode = info->proc_data.work_mode;
+    v->cur_cp_mode = info->proc_data.cur_cp_mode;
+    v->ratio = info->proc_data.ratio;
+    v->min_adp_volt = info->proc_data.min_adp_volt;
+    v->max_adp_volt = info->proc_data.max_adp_volt;
+    v->max_adp_curr = info->proc_data.max_adp_curr;
+    v->cur_adp_volt = info->proc_data.cur_adp_volt;
+    v->stop_charging = info->proc_data.stop_charging;
+    v->fv_mv = info->qc_normal_charge_fv_max_mv;
+    v->delta_fv_mv = info->smartchg_delta_fv;
+}
+
+/* Once per load, so a layout that differs on the device can be fixed from dmesg. */
+static void qc3b_log_layout(const struct ouc_mca_view *v)
+{
+    pr_warn("ouc: QC3 B layout check failed, assist idle: dt %d %d %d %d %d %d %d %d %d %d %d %d"
+            " qc=%d type=%d proto=%d mode=%d ratio=%d cp=%d adp=%d..%d/%d self=%d stop=%d flag=%d\n",
+            v->dt[0], v->dt[1], v->dt[2], v->dt[3], v->dt[4], v->dt[5], v->dt[6], v->dt[7], v->dt[8],
+            v->dt[9], v->dt[10], v->dt[11], v->is_platform_qc, v->adp_type, v->cur_protocol, v->work_mode,
+            v->ratio, v->cur_cp_mode, v->min_adp_volt, v->max_adp_volt, v->max_adp_curr,
+            v->thermal_cur_ptr == v->info_addr + OUC_MCA_OFF(thermal_cur[1]), v->stop_charging, v->charge_flag);
+}
+
+/* Sleeping reads (I2C / glink, votable mutex): never called with state_lock held. */
+static int qc3b_read(struct ouc_qc3b_readings *r)
+{
+    int ua = 0;
+
+    if (!div2_single)
+        div2_single = find_votable("div2_single");
+    if (!div2_single)
+        return 0;
+    if (cp_bus_voltage(CP_MASTER, &r->vbus_mv) || cp_bus_current(CP_MASTER, &r->ibus_ma) ||
+        fg_voltage(&r->vbat_mv) || fg_current(&ua))
+        return 0;
+    r->ibat_ma = -(ua / 1000); /* as mca_quick_charge_update_ibat, Q:139-140 */
+    r->ibat_vote_ma = votable_result(div2_single);
+    return r->ibat_vote_ma >= 0;
+}
+
+/* After the stock round, in its workqueue context. Takes state_lock only to copy state in and out. */
+static void qc3b_run(volatile struct ouc_mca_quick_charge_info *info, int before_mv, int stock_ret)
+{
+    struct ouc_qc3b_session session;
+    struct ouc_qc3b_lease lease;
+    struct ouc_qc3b_observed seen;
+    struct ouc_qc3b_readings r;
+    struct ouc_qc3b_plan plan;
+    struct ouc_mca_view view;
+    unsigned long flags;
+    uint64_t now;
+    int readings_ok = 0;
+    int stepped = 0;
+
+    r.vbus_mv = r.ibus_ma = r.vbat_mv = r.ibat_ma = r.ibat_vote_ma = 0;
+
+    flags = lock_state();
+    now = mono_ns();
+    session = qc3b_session;
+    lease.active = qc3b_deadline_ns > now;
+    lease.limits = ouc_qc3b_clamp(qc3b_limits);
+    unlock_state(flags);
+
+    if (info) {
+        qc3b_view(info, &view);
+        ouc_qc3b_observe(&view, before_mv, stock_ret, now, &seen);
+        if (!layout_logged && (!seen.layout_ok || (seen.qc3b && !seen.witness_ok))) {
+            layout_logged = true;
+            qc3b_log_layout(&view);
+        }
+    } else {
+        ouc_qc3b_unseen(now, &seen);
+    }
+    ouc_qc3b_gate(&session, &seen, &lease, &plan);
+    if (plan.need_readings) {
+        readings_ok = qc3b_read(&r);
+        ouc_qc3b_decide(&session, &seen, &lease, &r, readings_ok, &plan);
+    }
+    if (plan.target_mv &&
+        ouc_qc3b_target_safe(seen.cur_mv, plan.target_mv, lease.active ? lease.limits.vmax_mv : 0)) {
+        /* Absolute request; sleeps ~50 ms per 200 mV while VBUS settles (P:205-263). */
+        stepped = qc_set_volt(QC_PORT, plan.target_mv) == 0;
+        if (stepped && info->proc_data.cur_adp_volt == seen.cur_mv)
+            info->proc_data.cur_adp_volt = plan.target_mv;
+    }
+    ouc_qc3b_finish(&session, &plan, stepped, now, &r, readings_ok);
+
+    flags = lock_state();
+    qc3b_session = session;
+    if (plan.skip)
+        ++skip_count;
+    unlock_state(flags);
+}
+
+static void before_regulation(hook_fargs1_t *args, void *unused)
+{
+    volatile struct ouc_mca_quick_charge_info *info =
+        (volatile struct ouc_mca_quick_charge_info *)(uintptr_t)args->arg0;
+    unsigned long flags;
+
+    (void)unused;
+    args->local.data0 = 0; /* info, 0 when unusable */
+    args->local.data1 = 0; /* counted in regulation_calls */
+    args->local.data2 = 0; /* cur_adp_volt on entry */
+
+    flags = lock_state();
+    if (!stopping) {
+        ++regulation_calls;
+        args->local.data1 = 1;
+    }
+    unlock_state(flags);
+    if (!args->local.data1 || is_bad_address((void *)info) || ((uintptr_t)info & 7))
+        return;
+    args->local.data0 = (uintptr_t)info;
+    args->local.data2 = (uint32_t)info->proc_data.cur_adp_volt;
+}
+
+static void after_regulation(hook_fargs1_t *args, void *unused)
+{
+    unsigned long flags;
+
+    (void)unused;
+    if (!args->local.data1)
+        return;
+
+    qc3b_run((volatile struct ouc_mca_quick_charge_info *)(uintptr_t)args->local.data0,
+             (int)(uint32_t)args->local.data2, (int)args->ret);
+
+    flags = lock_state();
+    --regulation_calls;
+    unlock_state(flags);
+}
+
+/* Exported names are unique; prefer the owning module, then any. */
+static unsigned long lookup_export(const char *qualified, const char *name)
+{
+    unsigned long addr = kallsyms_lookup_name(qualified);
+
+    return addr ? addr : kallsyms_lookup_name(name);
+}
+
+#define EXPORTED(module, name) lookup_export(module ":" name, name)
+
+static void qc3b_install(void)
+{
+    int err;
+
+    ouc_qc3b_init(&qc3b_session);
+    regulation_fn = (void *)kallsyms_lookup_name(QUICK_MODULE "mca_qc_quick_charge_regulation");
+    qc_set_volt = (typeof(qc_set_volt))EXPORTED("mca_protocol_qc_class", "protocol_class_qc_set_volt");
+    cp_bus_voltage = (typeof(cp_bus_voltage))EXPORTED("mca_platform_cp_class", "platform_class_cp_get_bus_voltage");
+    cp_bus_current = (typeof(cp_bus_current))EXPORTED("mca_platform_cp_class", "platform_class_cp_get_bus_current");
+    fg_voltage = (typeof(fg_voltage))EXPORTED("mca_strategy_fg_class", "strategy_class_fg_ops_get_voltage");
+    fg_current = (typeof(fg_current))EXPORTED("mca_strategy_fg_class", "strategy_class_fg_ops_get_current");
+    find_votable = (typeof(find_votable))EXPORTED("mca_common", "mca_find_votable");
+    votable_result = (typeof(votable_result))EXPORTED("mca_common", "mca_get_effective_result");
+    if (!regulation_fn || !qc_set_volt || !cp_bus_voltage || !cp_bus_current || !fg_voltage || !fg_current ||
+        !find_votable || !votable_result) {
+        pr_warn("ouc: QC3 B assist off, symbols missing (reg=%d volt=%d cp=%d/%d fg=%d/%d vote=%d/%d)\n",
+                !!regulation_fn, !!qc_set_volt, !!cp_bus_voltage, !!cp_bus_current, !!fg_voltage,
+                !!fg_current, !!find_votable, !!votable_result);
+        return;
+    }
+
+    err = hook_wrap1(regulation_fn, before_regulation, after_regulation, NULL);
+    if (err) {
+        pr_warn("ouc: QC3 B regulation hook failed (%d), assist off\n", err);
+        return;
+    }
+    qc_hooked = true;
+    pr_info("ouc: QC3 B regulation hook installed, lease off\n");
+}
+
 static long ouc_init(const char *args, const char *event, void *reserved)
 {
     int err;
@@ -222,6 +439,7 @@ static long ouc_init(const char *args, const char *event, void *reserved)
 
     hooked = true;
     pr_info("ouc: monitor hook installed, lease off\n");
+    qc3b_install();
     return 0;
 }
 
@@ -251,6 +469,10 @@ static long ouc_status(void)
         if (limits.mask & OUC_QC3)
             word |= OUC_ST_QC3;
     }
+    if (qc3b_deadline_ns > now)
+        word |= OUC_ST_QC3B_LEASE;
+    if (ouc_qc3b_active(&qc3b_session, now))
+        word |= OUC_ST_QC3B_ACTIVE;
     word |= (long)(apply_count & OUC_ST_APPLY_MASK) << OUC_ST_APPLY_SHIFT;
     unlock_state(flags);
     return word;
@@ -267,26 +489,53 @@ static long ouc_skips(void)
     return skipped > 0x7fffffffULL ? 0x7fffffffL : (long)skipped;
 }
 
+static long ouc_qc3b_status(void)
+{
+    unsigned long flags;
+    long word;
+
+    flags = lock_state();
+    word = ouc_qc3b_report(&qc3b_session, mono_ns());
+    unlock_state(flags);
+    return word;
+}
+
 static long ouc_control(const char *args, char __user *out_msg, int outlen)
 {
     struct ouc_request request;
-    enum ouc_command_kind kind = ouc_parse(args, &request);
+    /* qc_hooked is final once init returns, before any control call. */
+    enum ouc_command_kind kind = ouc_supported(ouc_parse(args, &request), qc_hooked);
     unsigned long flags;
     long result = 0;
 
     (void)out_msg;
     (void)outlen;
-    if (kind == OUC_INVALID)
+    switch (kind) {
+    case OUC_INVALID:
         return -EINVAL;
-    if (kind == OUC_STATUS)
+    case OUC_STATUS:
         return ouc_status();
-    if (kind == OUC_SKIPS)
+    case OUC_SKIPS:
         return ouc_skips();
+    case OUC_QC3B_INFO:
+        return ouc_qc3b_status();
+    default:
+        break;
+    }
 
     flags = lock_state();
     if (stopping) {
         result = -ESHUTDOWN;
-    } else if (kind == OUC_OFF || !request.limits.mask) {
+    } else if (kind == OUC_OFF) {
+        deadline_ns = 0;
+        limits.mask = 0;
+        qc3b_deadline_ns = 0;
+    } else if (kind == OUC_QC3B_OFF) {
+        qc3b_deadline_ns = 0;
+    } else if (kind == OUC_QC3B) {
+        qc3b_limits = ouc_qc3b_clamp(request.qc3b);
+        qc3b_deadline_ns = mono_ns() + request.ttl_ms * NS_PER_MS;
+    } else if (!request.limits.mask) {
         deadline_ns = 0;
         limits.mask = 0;
     } else {
@@ -311,22 +560,32 @@ static long ouc_exit(void *reserved)
     stopping = true;
     deadline_ns = 0;
     limits.mask = 0;
-    pending = monitor_calls;
+    qc3b_deadline_ns = 0;
+    pending = monitor_calls + regulation_calls;
     unlock_state(flags);
 
-    /* Keep the after hook installed until any invocation that could have written has returned. */
+    /*
+     * Keep the after hooks installed until any invocation that could have
+     * written has returned. A raised QC3 B voltage is left to the stock
+     * regulation (still within 9.5 V): stepping here could sleep while stock
+     * owns the path.
+     */
     while (pending) {
         sleep_ms(10);
         flags = lock_state();
-        pending = monitor_calls;
+        pending = monitor_calls + regulation_calls;
         unlock_state(flags);
     }
     if (sync_tasks) {
         /* Drain callbacks already read from the chain before releasing its trampoline. */
         hook_unwrap_remove(monitor_fn, before_monitor, after_monitor, 0);
+        if (qc_hooked)
+            hook_unwrap_remove(regulation_fn, before_regulation, after_regulation, 0);
         sync_tasks();
     }
     hook_unwrap(monitor_fn, before_monitor, after_monitor);
+    if (qc_hooked)
+        hook_unwrap(regulation_fn, before_regulation, after_regulation);
 
     info = *info_slot;
     if (info == initial_info && signature_matches(info, true, false))
@@ -334,7 +593,7 @@ static long ouc_exit(void *reserved)
     else
         pr_err("ouc: unload signature or pointer mismatch; skipped final restore\n");
 
-    pr_info("ouc: monitor hook removed\n");
+    pr_info("ouc: hooks removed\n");
     return 0;
 }
 

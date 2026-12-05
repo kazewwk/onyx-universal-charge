@@ -178,10 +178,11 @@ fn run_loop(sys: &RealSys, events: &mut EventLog, leases: &mut kpm::Client) -> i
         record_error(sys, events, "actuator_error", "下发充电投票失败", result, &mut vote_error);
 
         // The lease raises the Buck defaults; the votes above only lower them.
-        // On QC3 class B the KPM assists VBUS instead (a separate lease).
+        // On QC3 class B the KPM assists VBUS instead (a separate lease), and
+        // after its safe exit the plug-in takes the QC3 Buck lease.
         let plan = eligibility.decide(&boost::Input {
             disabled, charger, batt_c: raw[SensorId::Batt as usize], soc: battery.soc, state: output.state,
-            leased: leases.leased(now), boosted_at: leases.boosted_at(),
+            leased: leases.leased(now), boosted_at: leases.boosted_at(), qc3b_exit_at: leases.qc3b_exit_at(),
         }, &cfg, now);
         if let Some(trip) = eligibility.take_trip_event() {
             events.add(sys, Level::Warn, "boost_trip", trip);
@@ -433,7 +434,7 @@ mod tests {
     }
 
     fn assist(active: bool, delta_mv: Option<u32>, reason: &str) -> status::Qc3bStatus {
-        status::Qc3bStatus { lease: active, active, delta_mv, vbus_mv: None, ibus_ma: None, reason: reason.into() }
+        status::Qc3bStatus { lease: active, active, delta_mv, vbus_mv: None, ibus_ma: None, reason: reason.into(), exited: false }
     }
 
     fn logged(sys: &FakeSys, prefix: &str) -> Vec<String> {

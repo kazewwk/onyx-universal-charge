@@ -113,6 +113,9 @@ pub struct Qc3bStatus {
     pub vbus_mv: Option<u32>,
     pub ibus_ma: Option<u32>,
     pub reason: String,
+    // This plug-in left the charge pump (KPM safe exit, reason 22); stock
+    // charges through the Buck until unplug.
+    pub exited: bool,
 }
 
 fn process_stat(sys: &impl Sys, pid: u32) -> Option<String> {
@@ -392,7 +395,7 @@ mod tests {
         assert_eq!((&s["kpm"]["lease"], &s["kpm"]["enabled"]), (&json!(false), &json!(false)));
         assert_eq!(s["kpm"]["qc3b"], json!({
             "lease": false, "active": false, "delta_mv": null, "vbus_mv": null, "ibus_ma": null,
-            "reason": "温控守护进程未运行"
+            "reason": "温控守护进程未运行", "exited": false
         }));
     }
 
@@ -416,11 +419,12 @@ mod tests {
             reason: "QC3 B 类走电荷泵，由 QC3 B 类升压处理".into(), version: None, outdated: true,
             qc3b: Qc3bStatus {
                 lease: true, active: true, delta_mv: Some(600), vbus_mv: Some(8500), ibus_ma: Some(2300),
-                reason: "升压中".into(),
+                reason: "升压中".into(), exited: false,
             },
         };
         assert_eq!(json!(kpm)["qc3b"], json!({
-            "lease": true, "active": true, "delta_mv": 600, "vbus_mv": 8500, "ibus_ma": 2300, "reason": "升压中"
+            "lease": true, "active": true, "delta_mv": 600, "vbus_mv": 8500, "ibus_ma": 2300, "reason": "升压中",
+            "exited": false
         }));
         // ctl status goes through serde_json::Value (sorted keys): the first
         // "lease" after "kpm" is still the Buck lease, but the first "reason"

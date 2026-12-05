@@ -70,6 +70,8 @@ done
 
 touch /data/local/tmp/ouc/chglog/STOP 2>/dev/null
 "$OUCD" ctl events 200 > "$OUT/events.json" 2>&1
+# KPM 0.2.1+: QC3 B decision lines ("ouc: qc3b r=… cur=… vbus=…").
+dmesg 2>/dev/null | grep 'ouc: ' > "$OUT/kpm_dmesg.txt"
 # Did batterysecret try, and was it denied?
 dmesg 2>/dev/null | grep -iE 'avc.*batterysecret|batterysecret|real_type changed|pd verified|verify_process' > "$OUT/auth_dmesg.txt"
 logcat -d -b all 2>/dev/null | grep -iE 'batterysecret|pd_auth|verify' | tail -n 400 > "$OUT/auth_logcat.txt"

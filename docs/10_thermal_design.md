@@ -251,7 +251,8 @@ MCA 没有真正的有线旁路：`smart_bypass` 只是一个限流器，而且�
 
 | 命令 | 输出 |
 |---|---|
-| `oucd ctl status` | 第 9.4 节的状态；守护进程未运行或状态超过 5 s 未刷新时 `daemon.state` = `stopped` |
+| `oucd ctl status` | 第 9.4 节的状态；守护进程未运行或状态超过 15 s 未刷新时 `daemon.state` = `stopped`（v0.4 起未插充电器时每 5 s 刷新一次） |
+| `oucd ctl summary` | 纯文本（例外，不是 JSON），模块操作按钮显示的两到三行：`智能温控 <状态> · 输入功率 <N mW|—> · 限制因素 <…|—>`、`快充提升 <正在提升|未提升> · <原因>`，QC3 B 升压时再加一行 |
 | `oucd ctl history [n]` | CSV（例外，不是 JSON），表头 `ts,soc,ibat_ma,vbat_mv,power_mw,target_ma,stock_ma,batt_c,conn_c,chg_c,skin_c,scene,state` |
 | `oucd ctl events [n]` | `[{"ts","level":"info|warn|guard|error","code","msg"}]`，旧的在前 |
 | `oucd ctl config get` | `{"ok":true,"config":{…},"limits":{…},"defaults":{…}}` |
@@ -291,7 +292,12 @@ MCA 没有真正的有线旁路：`smart_bypass` 只是一个限流器，而且�
   "bypass": { "supported": true, "enabled": false, "active": false, "reason": "…" },
   "guard": { "tripped": false, "sensor": null },
   "overrides": { "state": "verified", "files": 98, "key": 0, "checked_ts": 1764799990 },
-  "kpm": { "loaded": true, "lease": false, "tier": 2 },
+  "kpm": { "enabled": true, "loaded": true, "sig_ok": true, "hooked": true,
+           "version": 200, "outdated": false, "lease": true,
+           "values": { "pd_in": 3000, "pd_chg": 4000, "qc2_in": 1800, "qc2_chg": 4000, "qc3_in": 2000 },
+           "reason": "已提升 PD 固定档：输入 3000 mA，充电 4000 mA",
+           "qc3b": { "lease": false, "active": false, "delta_mv": null, "vbus_mv": null,
+                     "ibus_ma": null, "reason": "当前充电器不是 QC3 B 类" } },
   "events_seq": 42
 }
 ```
@@ -302,6 +308,7 @@ MCA 没有真正的有线旁路：`smart_bypass` 只是一个限流器，而且�
 - `control.limiter`：`batt` `chg` `conn` `skin` `soc` `max` `envelope` `none`。
 - `control.stock_ma`：按当前机身温度在**原厂**曲线上查到的电流，供 WebUI 对比「原厂此刻会给多少」（估算）。
 - `overrides.state`：`verified` `pending` `failed` `removed` `disabled`。
+- `kpm`（v0.4）：`sig_ok` / `hooked` 在补丁未加载或本轮状态读取失败时为 `null`（先看 `loaded`）；`version` 是补丁 `version` 命令的原始整数（major × 10000 + minor × 100 + patch，0.2.0 = 200），未加载时为 `null`；`outdated` 为真表示加载的是旧补丁（版本低于 200 或不支持该命令），此时租约按旧上限、不发 QC3 B 命令，重启后加载新补丁。`qc3b` 各字段见 docs/13 §3，`delta_mv` 在升压开始于 `oucd` 启动之前时为 `null`。
 
 ## 10. 生命周期与回滚
 

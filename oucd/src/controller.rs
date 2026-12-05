@@ -12,6 +12,8 @@ const DEADBAND: f64 = 0.3;
 const RISE_MA_PER_S: f64 = 300.0 / 5.0;
 const DECREASE_DWELL_S: f64 = 10.0;
 const GUARD_HYSTERESIS_C: f64 = 3.0;
+// A sensor missing during the hard guard is reported at most this often.
+const GUARD_WARN_S: f64 = 60.0;
 // Every sensor predicted at least this far below its target: nothing to
 // regulate. The prediction already includes the 60 s slope.
 const FREE_HEADROOM_C: f64 = 3.0;
@@ -108,6 +110,8 @@ pub struct Output {
     pub headroom_c: Option<f64>,
     pub reason: String,
     pub guard: Option<SensorId>,
+    // For the event log: a sensor that cannot be read during the guard.
+    pub warning: Option<String>,
     pub bypass_reason: &'static str,
     pub vote: Vote,
 }
@@ -117,7 +121,7 @@ impl Default for Output {
         Self {
             state: State::Idle, target_ma: None, min_ma: None, max_ma: None,
             limiter: Limiter::None, headroom_c: None, reason: "等待采样".into(),
-            guard: None, bypass_reason: "等待采样", vote: Vote::Release,
+            guard: None, warning: None, bypass_reason: "等待采样", vote: Vote::Release,
         }
     }
 }
@@ -139,6 +143,7 @@ pub struct Controller {
     last_decrease: Option<f64>,
     flow: Option<f64>,
     guard: Option<SensorId>,
+    guard_warned: Option<f64>,
 }
 
 fn taper_active(cfg: &Config, soc: Option<i32>) -> bool {
@@ -173,7 +178,7 @@ impl Controller {
         let dt = dt.max(0.0);
         self.clock += dt;
         let mut out = Output::default();
-        self.update_guard(input.readings, &hard_limits(cfg));
+        out.warning = self.update_guard(input.readings, &hard_limits(cfg));
         out.guard = self.guard;
         if input.disabled || cfg.mode == Mode::Stock {
             self.clear_current();
@@ -355,14 +360,27 @@ impl Controller {
         self.flow = None;
     }
 
-    fn update_guard(&mut self, readings: &Readings, hard: &[f64; 4]) {
+    // Trips when any reading reaches its hard limit. Clears once the tripped
+    // sensor reads at least 3 ℃ below its limit and so does every other
+    // sensor that reads at all. Returns a warning, at most once a minute,
+    // while a sensor is missing during the guard.
+    fn update_guard(&mut self, readings: &Readings, hard: &[f64; 4]) -> Option<String> {
+        let guarded = self.guard.is_some();
+        let cool = |i: usize| readings[i].map(|c| c <= hard[i] - GUARD_HYSTERESIS_C);
         if let Some(i) = (0..IDS.len()).find(|&i| readings[i].is_some_and(|c| c >= hard[i])) {
             self.guard = Some(IDS[i]);
-        } else if readings.iter().zip(hard).all(|(value, limit)| {
-            value.is_some_and(|c| c <= limit - GUARD_HYSTERESIS_C)
-        }) {
-            self.guard = None;
+        } else if let Some(tripped) = self.guard {
+            if cool(tripped as usize) == Some(true) && (0..IDS.len()).all(|i| cool(i) != Some(false)) {
+                self.guard = None;
+            }
         }
+        let missing: Vec<_> = (0..IDS.len()).filter(|&i| readings[i].is_none()).map(|i| IDS[i].label()).collect();
+        let due = self.guard_warned.map_or(true, |at| self.clock - at >= GUARD_WARN_S);
+        if !(guarded || self.guard.is_some()) || missing.is_empty() || !due {
+            return None;
+        }
+        self.guard_warned = Some(self.clock);
+        Some(format!("硬温度保护期间{}读数缺失", missing.join("、")))
     }
 }
 
@@ -523,19 +541,36 @@ mod tests {
     }
 
     #[test]
-    fn guard_requires_all_sensors_below_three_degree_margin() {
+    fn guard_clears_on_the_tripped_sensor_and_every_present_other() {
         let cfg = Config::default();
+        let hard = hard_limits(&cfg);
         let mut c = Controller::default();
         let mut sample = Sample::new(Proto::Pps, 46.0);
         let tripped = sample.step(&mut c, &cfg);
         assert_eq!((tripped.state, tripped.guard, tripped.target_ma), (State::Guard, Some(SensorId::Batt), Some(2000)));
+        assert!(tripped.warning.is_none());
         sample.readings[0] = Some(43.1);
         assert_eq!(sample.step(&mut c, &cfg).state, State::Guard);
+        // The tripped sensor itself has to read.
+        sample.readings[0] = None;
+        let missing = sample.step(&mut c, &cfg);
+        assert_eq!(missing.state, State::Guard);
+        assert_eq!(missing.warning.as_deref(), Some("硬温度保护期间电池读数缺失"));
+        // A present sensor within 3 ℃ of its hard limit holds the guard.
         sample.readings[0] = Some(43.0);
-        sample.readings[2] = None;
+        sample.readings[2] = Some(hard[2] - 2.0);
         assert_eq!(sample.step(&mut c, &cfg).state, State::Guard);
-        sample.readings[2] = Some(49.0);
-        assert_ne!(sample.step(&mut c, &cfg).state, State::Guard);
+        // A missing one does not; the warning waits for the minute.
+        sample.readings[2] = None;
+        let cleared = sample.step(&mut c, &cfg);
+        assert_ne!(cleared.state, State::Guard);
+        assert!(cleared.guard.is_none() && cleared.warning.is_none());
+        // Missing sensors outside the guard are not reported.
+        assert!(sample.step(&mut c, &cfg).warning.is_none());
+        sample.readings[0] = Some(46.0);
+        let warnings = (0..120).filter(|_| sample.step(&mut c, &cfg).warning.is_some()).count();
+        assert_eq!(warnings, 2);
+        assert_eq!(sample.step(&mut c, &cfg).state, State::Guard);
     }
 
     #[test]

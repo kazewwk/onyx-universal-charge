@@ -47,7 +47,10 @@ impl SceneReader {
         ibat_ma: Option<i64>,
         skin_rate: Option<f64>,
     ) -> Scene {
-        self.update_app(top_package(sys));
+        // Unplugged, the scene changes nothing: skip the top-app scan.
+        if online {
+            self.update_app(top_package(sys));
+        }
         let screen = screen_on(sys);
         let game = screen && self.top_pkg.as_ref().is_some_and(|pkg| cfg.game_apps.contains(pkg));
 
@@ -191,5 +194,26 @@ mod tests {
             let scene = reader.read(&sys, &cfg, true, Some(5200), Some(0.6 / 60.0));
             assert_eq!(scene.cooler_detected, second != 121);
         }
+    }
+
+    #[test]
+    fn unplugged_reads_skip_the_top_app_scan() {
+        let sys = FakeSys::default();
+        let mut reader = SceneReader::default();
+        let mut cfg = Config::default();
+        cfg.game_apps.push("com.example.game".into());
+        sys.put(TOP, "10\n");
+        sys.put("/proc/10/cmdline", "com.example.game\0");
+        sys.put(&format!("{BACKLIGHT}/display/brightness"), "1");
+        for _ in 0..5 {
+            assert_eq!(reader.read(&sys, &cfg, false, None, None).top_pkg, None);
+        }
+        for tick in 1..=3 {
+            let scene = reader.read(&sys, &cfg, true, None, None);
+            assert_eq!(scene.game, tick == 3, "{tick}");
+        }
+        // The last package stays known while unplugged.
+        sys.put(TOP, "");
+        assert_eq!(reader.read(&sys, &cfg, false, None, None).top_pkg.as_deref(), Some("com.example.game"));
     }
 }

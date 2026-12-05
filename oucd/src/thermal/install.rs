@@ -276,11 +276,18 @@ pub struct Installer {
     status: Status,
     next_check: f64,
     cleanup_retry: bool,
+    // Undecodable files are the same on every install: logged once per run.
+    unreadable_logged: bool,
 }
 
 impl Installer {
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    // Installing, verifying or retrying a cleanup: the daemon keeps 1 s ticks.
+    pub fn busy(&self) -> bool {
+        self.work.is_some() || self.verification.is_some() || self.cleanup_retry
     }
 
     pub fn tick(&mut self, sys: &impl Sys, desired: Desired, events: &mut EventLog) {
@@ -367,7 +374,8 @@ impl Installer {
             return Ok(());
         }
 
-        if !work.unreadable.is_empty() {
+        if !work.unreadable.is_empty() && !self.unreadable_logged {
+            self.unreadable_logged = true;
             events.add(sys, Level::Info, "override_unreadable", format!(
                 "{} 个温控文件无法解密，保持原厂：{}", work.unreadable.len(), work.unreadable.join("、"),
             ));
@@ -621,5 +629,22 @@ mod tests {
         installer.tick(&sys, Desired::Enabled, &mut events);
         assert_eq!(installer.status().state, State::Failed);
         assert_eq!(sys.read(&format!("{OVERRIDE_DIR}/thermal-normal.conf")).as_deref(), Some("external"));
+    }
+
+    #[test]
+    fn undecodable_files_are_reported_once_per_run() {
+        let sys = device_like();
+        let mut installer = Installer::default();
+        let mut events = EventLog::load(&sys);
+        let normal = format!("{OVERRIDE_DIR}/thermal-normal.conf");
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert!(sys.exists(&normal) && installer.busy());
+        installer.tick(&sys, Desired::Stock, &mut events);
+        assert!(!sys.exists(&normal) && !installer.busy());
+        installer.tick(&sys, Desired::Enabled, &mut events);
+        assert!(sys.exists(&normal));
+        events.flush(&sys).unwrap();
+        let log = sys.read("/data/adb/ouc/events.log").unwrap();
+        assert_eq!(log.matches("override_unreadable").count(), 1, "{log}");
     }
 }

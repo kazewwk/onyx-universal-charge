@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DATA: &str = "/data/adb/ouc";
 pub const RUNTIME: &str = "/dev/ouc";
@@ -24,6 +26,16 @@ const OP_LOCK: &str = "/data/adb/ouc/operation.lock";
 // The KPM SDK keeps one ctl0 argument buffer per module, so every ksud call
 // (the shell helpers' too) is serialized on this lock.
 const KPM_LOCK: &str = "/data/adb/ouc/kpm.lock";
+// Every external command (ksud, getprop, setprop, ...) is killed after this,
+// and waiting for the KPM lock is bounded the same way.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const KPM_LOCK_WAIT: Duration = Duration::from_secs(3);
+// ctl transactions wait for the daemon tick holding the operation lock; a
+// tick stuck on timed-out ksud calls can take several seconds.
+const OP_LOCK_WAIT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(10);
+// After the command exits, how long its output may still take to arrive.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
 // KPM caps (kpm/ouc-control.h, docs/13 §2.1): mask, then pd_in pd_chg qc2_in qc2_chg qc3_in.
 const LEASE_CAPS: [u32; 6] = [7, 3000, 4000, 2000, 4000, 2000];
 const LEASE_MIN_MA: u32 = 500;
@@ -160,7 +172,7 @@ fn allowed_command(program: &str, args: &[&str]) -> bool {
         ("getprop", [property]) => property.strip_prefix("init.svc.").is_some_and(service_name),
         ("setprop", ["ctl.restart", name]) => service_name(name),
         (KSUD, ["kpm", "list"]) | (KSUD, ["kpm", "load", KPM_FILE]) => true,
-        (KSUD, ["kpm", "control", "ouc", "off" | "status" | "qc3b off" | "qc3b-info"]) => true,
+        (KSUD, ["kpm", "control", "ouc", "off" | "status" | "version" | "qc3b off" | "qc3b-info"]) => true,
         (KSUD, ["kpm", "control", "ouc", command]) => allowed_lease(command) || allowed_qc3b(command),
         _ => false,
     }
@@ -208,25 +220,94 @@ impl Default for RealSys {
 }
 
 impl RealSys {
-    pub fn lock(&self, path: &str, wait: bool) -> io::Result<File> {
+    // Duration::ZERO tries once (WouldBlock while held); anything longer
+    // retries until then and fails with TimedOut.
+    pub fn lock(&self, path: &str, wait: Duration) -> io::Result<File> {
         self.mutate(path, Mutation::Touch)?;
         let file = File::open(checked_file(path, false)?)?;
-        let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
-        loop {
-            // The open file description holds the lock until File is dropped.
-            if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
-                return Ok(file);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+        flock_within(&file, wait).map_err(|err| match err.kind() {
+            io::ErrorKind::TimedOut => io::Error::new(err.kind(), format!("等待 {path} 超时")),
+            _ => err,
+        })?;
+        Ok(file)
     }
 
+    // `wait`: ctl transactions wait (bounded) for a running tick; the daemon
+    // tick itself does not.
     pub fn operation_lock(&self, wait: bool) -> io::Result<File> {
         self.mutate(DATA, Mutation::Directory)?;
-        self.lock(OP_LOCK, wait)
+        self.lock(OP_LOCK, if wait { OP_LOCK_WAIT } else { Duration::ZERO })
+    }
+}
+
+fn flock_within(file: &File, wait: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        // The open file description holds the lock until File is dropped.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock if wait.is_zero() => return Err(err),
+            io::ErrorKind::WouldBlock if Instant::now() < deadline => thread::sleep(POLL),
+            io::ErrorKind::WouldBlock => return Err(io::ErrorKind::TimedOut.into()),
+            _ => return Err(err),
+        }
+    }
+}
+
+fn timed_out(program: &str, limit: Duration) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("{program} 超过 {} 秒未返回", limit.as_secs_f64()))
+}
+
+// Reads a pipe to the end on its own thread, so a full pipe never stalls the
+// child while it is being waited for.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> io::Result<mpsc::Receiver<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().name("oucd-pipe".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    })?;
+    Ok(rx)
+}
+
+// Runs a command for at most `limit`: polled with try_wait, then killed and
+// reaped, which fails with TimedOut.
+fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + limit;
+    let mut child = Command::new(program).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()?;
+    let reap = |child: &mut Child, err: io::Error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(err)
+    };
+    let (stdout, stderr) = match drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?))) {
+        Ok(pipes) => pipes,
+        Err(err) => return reap(&mut child, err),
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            Ok(None) => return reap(&mut child, timed_out(program, limit)),
+            Err(err) => return reap(&mut child, err),
+        }
+    };
+    // A descendant can keep the pipes open after the command itself exits.
+    let grace = deadline.saturating_duration_since(Instant::now()).max(PIPE_GRACE);
+    let stdout = stdout.recv_timeout(grace).map_err(|_| timed_out(program, limit))?;
+    let stderr = stderr.recv_timeout(PIPE_GRACE).unwrap_or_default();
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        Err(io::Error::other(format!("{program}：{}", String::from_utf8_lossy(&stderr).trim())))
     }
 }
 
@@ -266,13 +347,8 @@ impl Sys for RealSys {
         if !allowed_command(program, args) {
             return Err(command_denied());
         }
-        let _serial = if program == KSUD { Some(self.lock(KPM_LOCK, true)?) } else { None };
-        let output = Command::new(program).args(args).output()?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(io::Error::other(format!("{program}：{}", String::from_utf8_lossy(&output.stderr).trim())))
-        }
+        let _serial = if program == KSUD { Some(self.lock(KPM_LOCK, KPM_LOCK_WAIT)?) } else { None };
+        run_within(program, args, COMMAND_TIMEOUT)
     }
 
     // All device mutations, including temporary files, locks and metadata, enter here.
@@ -487,3 +563,39 @@ impl Sys for FakeSys {
 #[cfg(test)]
 #[path = "allowlist_tests.rs"]
 mod allowlist_tests;
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    #[test]
+    fn commands_return_their_output_and_time_out() {
+        // More output than a pipe buffer holds: drained while waiting.
+        let big = run_within("sh", &["-c", "yes x | head -c 200000"], COMMAND_TIMEOUT).unwrap();
+        assert_eq!(big.len(), 200_000);
+        let err = run_within("sh", &["-c", "echo nope >&2; exit 3"], COMMAND_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("nope"), "{err}");
+        let start = Instant::now();
+        let err = run_within("sleep", &["5"], Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(run_within("/nonexistent/oucd-test", &[], COMMAND_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn lock_waits_are_bounded() {
+        let path = std::env::temp_dir().join(format!("oucd-lock-test-{}", std::process::id()));
+        let first = File::create(&path).unwrap();
+        flock_within(&first, Duration::ZERO).unwrap();
+        // A second open file description contends like another process.
+        let second = File::open(&path).unwrap();
+        assert_eq!(flock_within(&second, Duration::ZERO).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let start = Instant::now();
+        let err = flock_within(&second, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        drop(first);
+        flock_within(&second, Duration::from_millis(200)).unwrap();
+        let _ = fs::remove_file(path);
+    }
+}

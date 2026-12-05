@@ -97,9 +97,14 @@ pub struct ChargerReader {
     xiaomi_seen: bool,
 }
 
+// One sysfs read: the unplugged daemon checks this every second.
+pub fn online(sys: &impl Sys) -> bool {
+    read_num::<i32>(sys, &format!("{USB}/online")) == Some(1)
+}
+
 impl ChargerReader {
     pub fn read(&mut self, sys: &impl Sys) -> Charger {
-        let online = read_num::<i32>(sys, &format!("{USB}/online")) == Some(1);
+        let online = online(sys);
         let raw = sys.read(&format!("{QCOM}/real_type")).unwrap_or_default();
         self.xiaomi_seen = online && (self.xiaomi_seen || xiaomi_signal(sys));
         // MCA reports both ordinary and Xiaomi-verified PPS as PD_PPS.

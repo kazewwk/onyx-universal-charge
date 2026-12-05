@@ -10,7 +10,7 @@
  *   ouc_qc3b_observe()  driver fields (ouc_mca_view) -> gate inputs
  *   ouc_qc3b_gate()     everything decidable without sleeping reads
  *   ouc_qc3b_decide()   only when the gate asks for readings
- *   ouc_qc3b_record_safe() / ouc_qc3b_target_safe() last checks before the
+ *   ouc_qc3b_record_safe() / ouc_qc3b_request_safe() last checks before the
  *                       kernel writes cur_adp_volt or calls set_volt
  *   ouc_qc3b_finish()   records the outcome in the session
  * The session is copied out of and back into the KPM's locked state; nothing
@@ -29,15 +29,42 @@
  *    Raised, it steps down as reason 9 / 10 / 12.
  *  - An up step targets min(cur + 200, vmax) and needs at least 100 mV of
  *    room (else reason 14), so an off-grid stock record (2 VBAT + delta_volt,
- *    e.g. 8820) still reaches vmax exactly. Every up check uses that target;
- *    the follow check (VBUS moved 100 mV its way) is the same. Down steps,
- *    the walk back and every grid value stay on the grid through the record
- *    they start from.
+ *    e.g. 8820) still reaches vmax exactly. Up room: IBUS + gain <= IBUS cap,
+ *    and (VBUS + 200) x (IBUS + gain) <= pmax - 500 mW, with the measured
+ *    VBUS one pulse higher (a shortened step may still send a full pulse);
+ *    the follow check (VBUS moved 100 mV its way) uses the target. Down
+ *    steps, the walk back and every grid value stay on the grid through the
+ *    record they start from.
+ *  - Target and request: the target is the record a step writes to
+ *    cur_adp_volt (and checks afterwards); the request is the value given to
+ *    set_volt. protocol_class_qc_set_volt is an absolute request (P:205-263,
+ *    qcom_subpmic_set_qc_volt): the ADSP keeps its own tracked voltage T,
+ *    sends trunc((request - T) / 200) QC3 pulses (C division, toward zero)
+ *    and moves T 200 mV per pulse. Stock reaches its record R with upward
+ *    requests, so T is in (R - 200, R] at the session base, and each step
+ *    keeps that for its target:
+ *      up to R + 200 requests R + 200: exactly one pulse;
+ *      up shortened to vmax (R + d, d < 200) requests R + d: 0 or 1 pulse,
+ *        never above vmax;
+ *      down to R - 200 requests R - 399 (target - 199, never below 5000):
+ *        exactly one pulse for every T in (R - 200, R]; requesting the
+ *        target itself sends none unless T == R (0.2.2: on device VBUS never
+ *        followed a down step);
+ *      down shortened to the base (R - d) requests base - 199: one pulse if
+ *        T > base, else none, VBUS being at the base already.
  *  - Measured VBUS is trusted over cur_adp_volt: no up step while they differ
  *    by 300 mV or more (reason 13). After a step, the next good readings must
  *    show VBUS moved 100 mV its way; else cur_adp_volt is rolled back to the
  *    200 mV grid value nearest the measured VBUS, within [base, record before
  *    the step], and the step counts as not followed (no_follow).
+ *  - Release: a down step whose check rolls the record back above its target
+ *    (VBUS did not move 100 mV down and still shows more than the target)
+ *    counts; any other checked down step clears the count. The second in a
+ *    row releases the session (reason 21, also in every later round): the
+ *    record keeps what the check gave, and no step of any kind follows (up,
+ *    down, walk back, witness return) until the session resets (stale gap,
+ *    type change, someone else moving cur_adp_volt). Unload does not wait
+ *    for a released session.
  *  - Without readings: cur > vmax still steps down, and two failed reading
  *    rounds in a row while above base walk back to base. When only the layout
  *    witnesses fail (DT signature and QC3 B type still hold, same info), a
@@ -69,14 +96,16 @@ enum {
     OUC_QC3B_GAIN_INIT_MA = 800,     /* expected IBUS rise per step */
     OUC_QC3B_GAIN_MIN_MA = 300,
     OUC_QC3B_GAIN_MAX_MA = 1200,
-    OUC_QC3B_IBUS_DOWN_HYS_MA = 100, /* down above cap + 100 */
-    OUC_QC3B_IBUS_UP_HYS_MA = 50,    /* up while IBUS + gain <= cap + 50 */
+    OUC_QC3B_IBUS_DOWN_HYS_MA = 100, /* down above cap + 100; up while IBUS + gain <= cap */
+    OUC_QC3B_POWER_UP_MARGIN_MW = 500, /* up while (VBUS + 200) x (IBUS + gain) <= pmax - 500 mW */
+    OUC_QC3B_DOWN_REQ_MV = 199,      /* a down step requests target - 199 (header comment) */
     OUC_QC3B_VBAT_DOWN_MARGIN_MV = 30,
     OUC_QC3B_VBAT_UP_MARGIN_MV = 80,
     OUC_QC3B_VBUS_MATCH_MV = 300,    /* up only while |VBUS - cur_adp_volt| < 300 */
     OUC_QC3B_VBUS_OVER_MV = 200,     /* down while VBUS > vmax + 200, leased or not */
     OUC_QC3B_FOLLOW_MV = 100,        /* a step counts as followed when VBUS moved this much its way */
     OUC_QC3B_NO_FOLLOW_MAX = 2,      /* unfollowed steps in a row before up stops */
+    OUC_QC3B_DOWN_FAILS_MAX = 2,     /* down steps in a row left above their target before release */
     OUC_QC3B_READ_FAILS_RETURN = 2,  /* failed reading rounds in a row before walking back */
     OUC_QC3B_COUNT_MAX = 1000,       /* saturation of the in-a-row counters */
     OUC_QC3B_ADP_MIN_MV = 5000,      /* set_volt floor (P:112-113) */
@@ -100,6 +129,8 @@ struct ouc_qc3b_session {
     unsigned long info_addr;         /* the witnessed info the base was taken from */
     int gain_ma;
     int no_follow;                   /* steps in a row VBUS did not follow */
+    int down_fails;                  /* checked down steps in a row that left VBUS above their target */
+    int released;                    /* no step of any kind until the session resets */
     int read_fails;                  /* reading rounds in a row that failed */
     int verify;                      /* the last step waits for its VBUS check */
     int step_from_mv;                /* cur_adp_volt before that step */
@@ -150,7 +181,8 @@ struct ouc_qc3b_readings {
 
 struct ouc_qc3b_plan {
     int reason;
-    int target_mv;                   /* 0: no step this round */
+    int target_mv;                   /* 0: no step this round; else the record the step writes */
+    int request_mv;                  /* set_volt value for target_mv, ouc_qc3b_request() */
     int record_mv;                   /* 0: keep cur_adp_volt; else roll it back to this (no step) */
     int need_readings;
     int readings_good;               /* readings succeeded and are sane */
@@ -179,6 +211,8 @@ static inline void ouc_qc3b_reset(struct ouc_qc3b_session *s)
     s->info_addr = 0;
     s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
     s->no_follow = 0;
+    s->down_fails = 0;
+    s->released = 0;
     s->read_fails = 0;
     s->verify = 0;
     s->step_from_mv = 0;
@@ -228,6 +262,24 @@ static inline int ouc_qc3b_cur_ok(const struct ouc_qc3b_observed *o)
     return o->cur_mv >= OUC_QC3B_ADP_MIN_MV && o->cur_mv <= OUC_QC3B_VMAX_MAX;
 }
 
+/*
+ * set_volt value for a step from cur_mv to target_mv (header comment, ADSP
+ * model): an up step requests its target, a down step 199 mV under it, never
+ * below 5000.
+ */
+static inline int ouc_qc3b_request(int cur_mv, int target_mv)
+{
+    if (target_mv > cur_mv)
+        return target_mv;
+    return ouc_qc3b_max(target_mv - OUC_QC3B_DOWN_REQ_MV, OUC_QC3B_ADP_MIN_MV);
+}
+
+static inline void ouc_qc3b_step(struct ouc_qc3b_plan *p, int cur_mv, int target_mv)
+{
+    p->target_mv = target_mv;
+    p->request_mv = ouc_qc3b_request(cur_mv, target_mv);
+}
+
 static inline void ouc_qc3b_observe(const struct ouc_mca_view *v, int before_mv, int stock_ret,
                                     unsigned long long now_ns, struct ouc_qc3b_observed *o)
 {
@@ -259,6 +311,7 @@ static inline void ouc_qc3b_gate(struct ouc_qc3b_session *s, const struct ouc_qc
 {
     p->reason = OUC_QC3B_R_NONE;
     p->target_mv = 0;
+    p->request_mv = 0;
     p->record_mv = 0;
     p->need_readings = 0;
     p->readings_good = 0;
@@ -297,15 +350,19 @@ static inline void ouc_qc3b_gate(struct ouc_qc3b_session *s, const struct ouc_qc
          * DT signature and QC3 B type still hold on the info whose witnesses
          * passed when the base was taken: undo our raise, nothing more.
          */
-        if (s->base_mv && o->cur_mv > s->base_mv && o->info_addr == s->info_addr && o->charging &&
-            ouc_qc3b_cur_ok(o) && ouc_qc3b_gap_ok(s)) {
+        if (!s->released && s->base_mv && o->cur_mv > s->base_mv && o->info_addr == s->info_addr &&
+            o->charging && ouc_qc3b_cur_ok(o) && ouc_qc3b_gap_ok(s)) {
             p->reason = OUC_QC3B_R_RETURN;
-            p->target_mv = ouc_qc3b_max(o->cur_mv - OUC_QC3B_STEP_MV, s->base_mv);
+            ouc_qc3b_step(p, o->cur_mv, ouc_qc3b_max(o->cur_mv - OUC_QC3B_STEP_MV, s->base_mv));
         }
         return;
     }
     if (!o->regulating || !ouc_qc3b_cur_ok(o)) {
         p->reason = OUC_QC3B_R_NOT_REGULATING;
+        return;
+    }
+    if (s->released) {
+        p->reason = OUC_QC3B_R_RELEASED; /* no step, no readings until the session resets */
         return;
     }
     if (!l->active) {
@@ -378,11 +435,16 @@ static inline int ouc_qc3b_grid(int vbus_mv, int from_mv, int base_mv)
     return ouc_qc3b_max(record, ouc_qc3b_max(base_mv, OUC_QC3B_ADP_MIN_MV));
 }
 
-/* Checks the last step against good readings; returns the record cur_adp_volt should hold. */
+/*
+ * Checks the last step against good readings; returns the record cur_adp_volt
+ * should hold. A down step rolled back above its target counts towards the
+ * release (header comment); any other checked down step clears the count.
+ */
 static inline int ouc_qc3b_verify(struct ouc_qc3b_session *s, int cur_mv, const struct ouc_qc3b_readings *r)
 {
     int up = s->step_to_mv > s->step_from_mv;
     int moved = up ? r->vbus_mv - s->vbus_at_step_mv : s->vbus_at_step_mv - r->vbus_mv;
+    int record;
 
     s->verify = 0;
     if (moved >= OUC_QC3B_FOLLOW_MV) {
@@ -390,13 +452,26 @@ static inline int ouc_qc3b_verify(struct ouc_qc3b_session *s, int cur_mv, const 
             s->no_follow = 0;
             s->gain_ma = ouc_qc3b_max(OUC_QC3B_GAIN_MIN_MA,
                                       ouc_qc3b_min(r->ibus_ma - s->ibus_at_step_ma, OUC_QC3B_GAIN_MAX_MA));
+        } else {
+            s->down_fails = 0;
         }
         return cur_mv;
     }
     /* An adapter that ignores the requests would only grow cur_adp_volt bookkeeping. */
     if (s->no_follow < OUC_QC3B_COUNT_MAX)
         ++s->no_follow;
-    return ouc_qc3b_grid(r->vbus_mv, s->step_from_mv, s->base_mv);
+    record = ouc_qc3b_grid(r->vbus_mv, s->step_from_mv, s->base_mv);
+    if (!up) {
+        if (record <= cur_mv) {
+            s->down_fails = 0; /* VBUS shows the target or less: the step did its job */
+        } else {
+            if (s->down_fails < OUC_QC3B_COUNT_MAX)
+                ++s->down_fails;
+            if (s->down_fails >= OUC_QC3B_DOWN_FAILS_MAX)
+                s->released = 1;
+        }
+    }
+    return record;
 }
 
 /*
@@ -434,8 +509,11 @@ static inline int ouc_qc3b_up_target(int cur_mv, int vmax_mv)
 
 /*
  * Up-step room, leased and nothing over a limit: 0 when every limit has room
- * for the up target, else the first one that has none (OUC_QC3B_R_HOLD_*).
- * The order only picks the reason; any failing term holds.
+ * for the up step, else the first one that has none (OUC_QC3B_R_HOLD_*).
+ * The order only picks the reason; any failing term holds. Power is predicted
+ * from the measured VBUS one pulse higher: on device an up step at IBUS 1512
+ * predicted 8632 x 2312 = 19.96 W from the target, and gave 8681 x 2381 =
+ * 20.7 W.
  */
 static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
                                 const struct ouc_qc3b_lease *l, const struct ouc_qc3b_readings *r, int cur_mv,
@@ -446,9 +524,10 @@ static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct o
 
     if (!next)
         return OUC_QC3B_R_HOLD_VMAX;
-    if (r->ibus_ma + gain > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_UP_HYS_MA)
+    if (r->ibus_ma + gain > ouc_qc3b_ibus_cap(l))
         return OUC_QC3B_R_HOLD_IBUS;
-    if ((long long)next * (r->ibus_ma + gain) > ouc_qc3b_pmax_uw(l))
+    if ((long long)(r->vbus_mv + OUC_QC3B_STEP_MV) * (r->ibus_ma + gain) >
+        ouc_qc3b_pmax_uw(l) - (long long)OUC_QC3B_POWER_UP_MARGIN_MW * 1000)
         return OUC_QC3B_R_HOLD_POWER;
     if (r->ibat_ma + 2 * gain >= ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma))
         return OUC_QC3B_R_HOLD_IBAT;
@@ -468,6 +547,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
     int good, raised, down = OUC_QC3B_R_NONE, hold = OUC_QC3B_R_NONE;
 
     p->target_mv = 0;
+    p->request_mv = 0;
     p->record_mv = 0;
     p->readings_good = 0;
     if (!p->need_readings)
@@ -486,7 +566,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
 
         if (record != cur) {
             p->record_mv = record; /* no step on top of a corrected record */
-            p->reason = OUC_QC3B_R_VBUS_MISMATCH;
+            p->reason = s->released ? OUC_QC3B_R_RELEASED : OUC_QC3B_R_VBUS_MISMATCH;
             return;
         }
     }
@@ -530,7 +610,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
         }
         p->reason = down;
         if (ouc_qc3b_gap_ok(s))
-            p->target_mv = ouc_qc3b_max(cur - OUC_QC3B_STEP_MV, s->base_mv);
+            ouc_qc3b_step(p, cur, ouc_qc3b_max(cur - OUC_QC3B_STEP_MV, s->base_mv));
         else
             p->reason = OUC_QC3B_R_INTERVAL;
         return;
@@ -557,7 +637,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
         return;
     }
     p->reason = OUC_QC3B_R_UP;
-    p->target_mv = ouc_qc3b_up_target(cur, vmax); /* nonzero: ouc_qc3b_hold() passed */
+    ouc_qc3b_step(p, cur, ouc_qc3b_up_target(cur, vmax)); /* nonzero: ouc_qc3b_hold() passed */
 }
 
 /* Last check before writing a rolled-back record: 5000..9500, at most one step above cur. */
@@ -578,6 +658,21 @@ static inline int ouc_qc3b_target_safe(int cur_mv, int target_mv, unsigned int v
     if (delta == 0 || delta > OUC_QC3B_STEP_MV || delta < -OUC_QC3B_STEP_MV)
         return 0;
     return delta < 0 || target_mv <= cap;
+}
+
+/*
+ * Last check before set_volt, on top of ouc_qc3b_target_safe(): an up step
+ * requests exactly its target, a down step a value in
+ * [max(5000, target - 199), target].
+ */
+static inline int ouc_qc3b_request_safe(int cur_mv, int target_mv, int request_mv, unsigned int vmax_mv)
+{
+    if (!ouc_qc3b_target_safe(cur_mv, target_mv, vmax_mv))
+        return 0;
+    if (target_mv > cur_mv)
+        return request_mv == target_mv;
+    return request_mv >= ouc_qc3b_max(OUC_QC3B_ADP_MIN_MV, target_mv - OUC_QC3B_DOWN_REQ_MV) &&
+           request_mv <= target_mv;
 }
 
 /*
@@ -706,12 +801,13 @@ static inline void ouc_qc3b_diag_fill(const struct ouc_qc3b_session *s, const st
 }
 
 /*
- * Unload: worth waiting for the hook to walk back, i.e. raised and the
- * regulation rounds (every 700 ms, MCA_QUICK_CHG_FAST_INTERVAL) still coming.
+ * Unload: worth waiting for the hook to walk back, i.e. raised, not released
+ * (it would not step) and the regulation rounds (every 700 ms,
+ * MCA_QUICK_CHG_FAST_INTERVAL) still coming.
  */
 static inline int ouc_qc3b_drain_wait(const struct ouc_qc3b_session *s, unsigned long long now)
 {
-    return ouc_qc3b_active(s, now) &&
+    return ouc_qc3b_active(s, now) && !s->released &&
            now - s->last_call_ns <= (unsigned long long)OUC_QC3B_EXIT_IDLE_MS * OUC_QC3B_NS_PER_MS;
 }
 

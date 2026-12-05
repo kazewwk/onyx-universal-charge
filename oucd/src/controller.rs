@@ -20,6 +20,10 @@ const TRACK_MARGIN_MA: f64 = 500.0;
 // Peak-hold of the measured battery current, so a momentary dip (charge pump
 // restart) is not mistaken for the real flow.
 const FLOW_DECAY_MA_PER_S: f64 = 100.0;
+// Highest Buck vote: the boost charge cap (KPM OUC_CHG_MAX, docs/13 §2.1),
+// which is also the stock buck_charge_curr default vote. With headroom the
+// vote sits here and lowers nothing, so the boost lease is not eaten.
+const BUCK_MAX_MA: u32 = 4000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,7 +201,7 @@ impl Controller {
         let max_ma = cfg.profile(input.scene).max_ma as u32;
         let range = match path {
             Path::Cp => Some((2000, max_ma.clamp(2000, 13500), 5000)),
-            Path::Buck => Some((500, max_ma.clamp(500, 3600), 1500)),
+            Path::Buck => Some((500, max_ma.clamp(500, BUCK_MAX_MA), 1500)),
             Path::None => None,
         };
         out.min_ma = range.map(|(min, _, _)| min);
@@ -489,16 +493,33 @@ mod tests {
         let mut c = Controller::default();
         let mut sample = Sample::new(Proto::Pd, 35.0);
         for _ in 0..120 {
-            assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(3600));
+            assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(4000));
         }
         sample.readings[0] = Some(41.0);
-        assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(1185));
+        assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(1585));
         sample.readings[0] = Some(45.0);
         for _ in 0..60 {
             assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(500));
         }
         sample.readings[0] = Some(36.0);
         assert_eq!(sample.step(&mut c, &cfg).target_ma, Some(560));
+    }
+
+    #[test]
+    fn buck_ceiling_covers_the_boost_charge_caps() {
+        // docs/13 §3: a 3600 mA ceiling would cap a 4000 mA boost lease.
+        let caps = &crate::config::limits()["boost"];
+        for key in ["pd_chg_ma", "qc2_chg_ma"] {
+            assert_eq!(caps[key][1].as_u64(), Some(u64::from(BUCK_MAX_MA)), "{key}");
+        }
+        let cfg = Config::default();
+        for proto in [Proto::Pd, Proto::Qc2, Proto::Qc3a] {
+            let out = Sample::new(proto, 30.0).step(&mut Controller::default(), &cfg);
+            assert_eq!((out.state, out.max_ma, out.vote), (State::Full, Some(4000), Vote::Limit(Path::Buck, 4000)), "{proto:?}");
+        }
+        // A lower scene maximum still applies.
+        let low = cfg.set(&["profiles.screen_on.max_ma=3000"]).unwrap();
+        assert_eq!(Sample::new(Proto::Pd, 30.0).step(&mut Controller::default(), &low).vote, Vote::Limit(Path::Buck, 3000));
     }
 
     #[test]

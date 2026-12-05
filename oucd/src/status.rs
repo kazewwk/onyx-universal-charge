@@ -88,6 +88,21 @@ pub struct Kpm {
     pub lease: bool,
     pub values: Option<Values>,
     pub reason: String,
+    // `ctl status` prints keys sorted, so this object comes before "reason"
+    // there: a text scan for the Buck reason has to skip it.
+    pub qc3b: Qc3bStatus,
+}
+
+// QC3 class B assist: status bits 6/7 and the decoded `qc3b-info`. The
+// numbers are null until the KPM has reported a decision.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Qc3bStatus {
+    pub lease: bool,
+    pub active: bool,
+    pub delta_mv: Option<u32>,
+    pub vbus_mv: Option<u32>,
+    pub ibus_ma: Option<u32>,
+    pub reason: String,
 }
 
 fn process_stat(sys: &impl Sys, pid: u32) -> Option<String> {
@@ -140,6 +155,7 @@ fn empty_status(sys: &impl Sys) -> Value {
         kpm: Kpm {
             loaded: false, sig_ok: false, hooked: false, enabled: cfg.boost.enabled, lease: false, values: None,
             reason: "温控守护进程未运行".into(),
+            qc3b: Qc3bStatus { reason: "温控守护进程未运行".into(), ..Qc3bStatus::default() },
         },
         events_seq: 0,
     })
@@ -338,20 +354,45 @@ mod tests {
         keys(&s["bypass"], &["supported", "enabled", "active", "reason"]);
         keys(&s["guard"], &["tripped", "sensor"]);
         keys(&s["overrides"], &["state", "files", "key", "checked_ts"]);
-        keys(&s["kpm"], &["loaded", "sig_ok", "hooked", "enabled", "lease", "values", "reason"]);
+        keys(&s["kpm"], &["loaded", "sig_ok", "hooked", "enabled", "lease", "values", "reason", "qc3b"]);
         assert!(s["kpm"]["values"].is_null());
         assert_eq!((&s["kpm"]["lease"], &s["kpm"]["enabled"]), (&json!(false), &json!(false)));
+        assert_eq!(s["kpm"]["qc3b"], json!({
+            "lease": false, "active": false, "delta_mv": null, "vbus_mv": null, "ibus_ma": null,
+            "reason": "温控守护进程未运行"
+        }));
     }
 
     #[test]
     fn kpm_lease_values_have_the_five_named_currents() {
         let kpm = Kpm {
             loaded: true, sig_ok: true, hooked: true, enabled: true, lease: true, reason: String::new(),
-            values: Some(Values { pd_in: 2000, pd_chg: 3600, qc2_in: 1600, qc2_chg: 3600, qc3_in: 2000 }),
+            values: Some(Values { pd_in: 3000, pd_chg: 4000, qc2_in: 1800, qc2_chg: 4000, qc3_in: 2000 }),
+            qc3b: Qc3bStatus::default(),
         };
         let value = json!(kpm);
         keys(&value["values"], &["pd_in", "pd_chg", "qc2_in", "qc2_chg", "qc3_in"]);
-        assert_eq!(value["values"]["qc2_in"], 1600);
+        assert_eq!(value["values"]["qc2_in"], 1800);
+    }
+
+    #[test]
+    fn kpm_qc3b_shape_and_its_place_in_ctl_status() {
+        let kpm = Kpm {
+            loaded: true, sig_ok: true, hooked: true, enabled: true, lease: false, values: None,
+            reason: "QC3 B 类走电荷泵，由 QC3 B 类升压处理".into(),
+            qc3b: Qc3bStatus {
+                lease: true, active: true, delta_mv: Some(600), vbus_mv: Some(8500), ibus_ma: Some(2300),
+                reason: "升压中".into(),
+            },
+        };
+        assert_eq!(json!(kpm)["qc3b"], json!({
+            "lease": true, "active": true, "delta_mv": 600, "vbus_mv": 8500, "ibus_ma": 2300, "reason": "升压中"
+        }));
+        // ctl status goes through serde_json::Value (sorted keys): the first
+        // "lease" after "kpm" is still the Buck lease, but the first "reason"
+        // is the QC3 B one.
+        let printed = json!({"kpm": kpm}).to_string();
+        assert!(printed.starts_with(r#"{"kpm":{"enabled":true,"hooked":true,"lease":false,"loaded":true,"qc3b":{"#), "{printed}");
     }
 
     #[test]

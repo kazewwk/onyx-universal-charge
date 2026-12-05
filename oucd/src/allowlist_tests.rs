@@ -34,12 +34,14 @@ fn allowlist_rejects_hazards_and_path_escapes() {
 fn allowlist_checks_the_vote_payload() {
     for bad in [
         "ouc quick 0#0", "ouc quick 1500#1500", "ouc quick 2000#-1", "ouc quick -1#-1",
-        "ouc buck -1", "ouc buck 4000", "ouc buck 0500", "ouc buck 500 extra",
+        "ouc buck -1", "ouc buck 4001", "ouc buck 499", "ouc buck 0500", "ouc buck 500 extra",
         "MTBF buck 500", "shell buck 500", "other buck 0",
     ] {
         assert!(check_mutation(ICHG, &Mutation::Vote(bad)).is_err(), "{bad}");
     }
-    for good in ["ouc quick 2000#2000", "ouc quick 22000#22000", "ouc buck 0", "ouc buck 3600"] {
+    // The Buck ceiling equals the 0.4 boost charge cap (and the stock
+    // buck_charge_curr default vote), so it never eats the boost.
+    for good in ["ouc quick 2000#2000", "ouc quick 22000#22000", "ouc buck 0", "ouc buck 3600", "ouc buck 4000"] {
         assert!(check_mutation(ICHG, &Mutation::Vote(good)).is_ok(), "{good}");
         assert!(check_mutation(ICHG_REAL, &Mutation::Vote(good)).is_ok(), "{good}");
     }
@@ -63,6 +65,13 @@ fn allowlist_checks_command_argv() {
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 4 500 500 500 500 500"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 7 1800 3300 1400 3300 1800"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 3000 4000 1800 4000 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 7 3000 4000 2000 4000 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 8500 1000 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9500 2500 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b off"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b-info"]),
     ];
     for (program, args) in good {
         assert!(allowed_command(program, args), "{program} {args:?}");
@@ -88,11 +97,11 @@ fn allowlist_checks_command_argv() {
         (KSUD, &["kpm", "control", "ouc", "lease 9000 1 2000 3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 0 2000 3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 8 2000 3600 1600 3600 2000"]),
-        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2001 3600 1600 3600 2000"]),
-        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3601 1600 3600 2000"]),
-        (KSUD, &["kpm", "control", "ouc", "lease 8000 2 2000 3600 1601 3600 2000"]),
-        (KSUD, &["kpm", "control", "ouc", "lease 8000 2 2000 3600 1600 3601 2000"]),
-        (KSUD, &["kpm", "control", "ouc", "lease 8000 4 2000 3600 1600 3600 2001"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 3001 4000 2000 4000 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 1 3000 4001 2000 4000 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 2 3000 4000 2001 4000 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 2 3000 4000 2000 4001 2000"]),
+        (KSUD, &["kpm", "control", "ouc", "lease 8000 4 3000 4000 2000 4000 2001"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 4 499 3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 0500 3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600"]),
@@ -100,6 +109,37 @@ fn allowlist_checks_command_argv() {
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 2000 "]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000  3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 -1"]),
+        // QC3 class B: fixed TTL and power, three VBUS tiers, IBUS 1000-2500.
+        (KSUD, &["kpm", "control", "ouc", "qc3b 7999 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 1000 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 08000 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 8000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9100 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 10000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 12000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 09000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 999 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2501 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 02300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 +2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 -1 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2300 22000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2300 19999"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2300"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2300 20000 1"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b 8000 9000 2300 20000 "]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b  8000 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", " qc3b 8000 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "QC3B 8000 9000 2300 20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b", "8000", "9000", "2300", "20000"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b", "off"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b on"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b off "]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b-info 1"]),
+        (KSUD, &["kpm", "control", "ouc", "qc3b_info"]),
+        (KSUD, &["kpm", "control", "other", "qc3b off"]),
+        (KSUD, &["kpm", "control", "other", "qc3b 8000 9000 2300 20000"]),
     ];
     for (program, args) in bad {
         assert!(!allowed_command(program, args), "{program} {args:?}");

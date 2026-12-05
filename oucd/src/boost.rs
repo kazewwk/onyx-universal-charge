@@ -2,19 +2,26 @@
 // Protocol boost eligibility (docs/12 §3.2), ported from the v0.1 shell
 // policy (ouc_decide). The KPM lease raises the Buck per-type defaults for
 // plain PD, QC2 and QC3 class A; the thermal votes still only lower them.
+// QC3 class B runs on the charge pump instead: there the KPM assists the
+// stock VBUS regulation (docs/13 §2.2, §3), a separate decision and lease.
 use serde::Serialize;
 
-use crate::charger::{Charger, Proto};
+use crate::charger::{Charger, Path, Proto};
 use crate::config::{self, Config, Mode};
 use crate::controller::State;
 
 // Xiaomi chargers read as plain PD until verification finishes.
 const PD_STABLE_S: f64 = 30.0;
 const QC_STABLE_S: f64 = 20.0;
-// A 9 V source sagging this low is collapsing (MCA's own non-compliant QC
-// check uses 7.2 V). Four low samples within the window end boosting for
-// this plug-in; one sample per v0.1 sampling period counts.
-const COLLAPSE_MV: i64 = 7600;
+// A source sagging below its path's floor is collapsing. Buck 9 V protocols:
+// 7.6 V (MCA's own non-compliant QC check uses 7.2 V). QC3 B charge pump:
+// VBUS rides at 2·VBAT + 300 mV (about 7.1 V at VBAT 3.4 V) and the pump
+// needs more than 2·VBAT (≥ 6.3 V even at 3.0 V), while an adapter that
+// gives up falls back towards 5 V: 6.0 V. Four low samples within the
+// window end boosting for this plug-in; one sample per v0.1 sampling period
+// counts.
+const COLLAPSE_BUCK_MV: i64 = 7600;
+const COLLAPSE_CP_MV: i64 = 6000;
 const COLLAPSE_COUNT: usize = 4;
 const COLLAPSE_WINDOW_S: f64 = 60.0;
 const COLLAPSE_SPACING_S: f64 = 2.0;
@@ -23,10 +30,13 @@ const COLLAPSE_SPACING_S: f64 = 2.0;
 const COLD_C: f64 = 15.0;
 const COLD_CLEAR_C: f64 = 17.0;
 const WARM_DELAY_S: f64 = 30.0;
+const XIAOMI: &str = "检测到小米充电器：原厂策略，OUC 不介入";
 
 pub const PD: u32 = 1;
 pub const QC2: u32 = 2;
 pub const QC3: u32 = 4;
+// QC3 class B assist power cap (docs/13 §3: fixed, not configurable).
+pub const QC3B_PMAX_MW: u32 = 20000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Values {
@@ -71,12 +81,41 @@ pub enum Decision {
     Off(String),
 }
 
+// The QC3 class B assist lease: VBUS ceiling and charger-side current cap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Qc3b {
+    pub vmax_mv: u32,
+    pub ibus_ma: u32,
+}
+
+impl From<&config::Boost> for Qc3b {
+    fn from(boost: &config::Boost) -> Self {
+        // Config::decode already snapped the tier and clamped the current.
+        Self { vmax_mv: boost.qc3b_vmax_mv.max(0) as u32, ibus_ma: boost.qc3b_ibus_ma.max(0) as u32 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Assist {
+    On(Qc3b),
+    Off(String),
+}
+
+// One tick's boost decisions. A charger is Buck or charge pump, so at most
+// one of the two applies at a time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub lease: Decision,
+    pub qc3b: Assist,
+}
+
 pub struct Input {
     pub disabled: bool,
     pub charger: Charger,
     pub batt_c: Option<f64>,
     pub state: State,
-    // A lease was in force during this sample (counts VBUS collapses).
+    // A Buck or QC3 B lease was in force during this sample (counts VBUS
+    // collapses).
     pub leased: bool,
 }
 
@@ -87,13 +126,18 @@ pub struct Boost {
     since: f64,
     xiaomi: bool,
     collapses: Vec<f64>,
-    cooldown: bool,
+    // The floor (mV) VBUS fell below four times: no boost until unplug.
+    cooldown: Option<i64>,
     cold: bool,
     warm_since: Option<f64>,
 }
 
 fn remaining(seconds: f64) -> u32 {
     seconds.ceil().max(1.0) as u32
+}
+
+fn collapse_mv(path: Path) -> i64 {
+    if path == Path::Cp { COLLAPSE_CP_MV } else { COLLAPSE_BUCK_MV }
 }
 
 fn held_by(state: State) -> Option<&'static str> {
@@ -108,11 +152,17 @@ fn held_by(state: State) -> Option<&'static str> {
 }
 
 impl Boost {
-    pub fn decide(&mut self, input: &Input, cfg: &Config, now: f64) -> Decision {
+    pub fn decide(&mut self, input: &Input, cfg: &Config, now: f64) -> Plan {
         self.track(input, now);
-        match self.eligible(input, cfg, now) {
-            Ok(lease) => Decision::Lease(lease),
-            Err(reason) => Decision::Off(reason),
+        Plan {
+            lease: match self.eligible(input, cfg, now) {
+                Ok(lease) => Decision::Lease(lease),
+                Err(reason) => Decision::Off(reason),
+            },
+            qc3b: match self.assist(input, cfg, now) {
+                Ok(qc3b) => Assist::On(qc3b),
+                Err(reason) => Assist::Off(reason),
+            },
         }
     }
 
@@ -141,20 +191,21 @@ impl Boost {
             }
             _ => self.warm_since = None,
         }
-        let low = charger.vbus_mv.is_some_and(|mv| mv < COLLAPSE_MV);
+        let floor = collapse_mv(charger.path);
+        let low = charger.vbus_mv.is_some_and(|mv| mv < floor);
         let spaced = self.collapses.last().map_or(true, |last| now - last >= COLLAPSE_SPACING_S);
-        if !self.cooldown && input.leased && low && spaced {
+        if self.cooldown.is_none() && input.leased && low && spaced {
             self.collapses.retain(|at| now - at < COLLAPSE_WINDOW_S);
             self.collapses.push(now);
             if self.collapses.len() >= COLLAPSE_COUNT {
-                self.cooldown = true;
+                self.cooldown = Some(floor);
                 self.collapses.clear();
             }
         }
     }
 
-    fn eligible(&self, input: &Input, cfg: &Config, now: f64) -> Result<Lease, String> {
-        let charger = &input.charger;
+    // Both decisions: the switches, a charger to act on, the cooldown.
+    fn plugged(&self, input: &Input, cfg: &Config) -> Result<(), String> {
         if input.disabled {
             return Err("模块已停用".into());
         }
@@ -164,27 +215,18 @@ impl Boost {
         if !cfg.boost.enabled {
             return Err("协议提升未开启".into());
         }
-        if !charger.online {
+        if !input.charger.online {
             return Err("未连接有线充电器".into());
         }
-        if self.cooldown {
-            return Err("60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升".into());
+        if let Some(mv) = self.cooldown {
+            return Err(format!("60 秒内 VBUS 低于 {:.1} V 达 4 次，本次插入不再提升", mv as f64 / 1000.0));
         }
-        if matches!(charger.proto, Proto::Pps | Proto::Mipps) {
-            return Err("PPS / 小米快充：原厂策略，OUC 不介入".into());
-        }
-        if self.xiaomi {
-            return Err("检测到小米充电器：原厂策略，OUC 不介入".into());
-        }
-        let (mask, enabled, need) = match charger.proto {
-            Proto::Pd => (PD, cfg.boost.pd, PD_STABLE_S),
-            Proto::Qc2 => (QC2, cfg.boost.qc2, QC_STABLE_S),
-            Proto::Qc3a => (QC3, cfg.boost.qc3, QC_STABLE_S),
-            other => return Err(format!("{}：原厂策略", other.label())),
-        };
-        if mask == PD && !charger.auth_readable {
-            return Err("PD 认证状态不可读".into());
-        }
+        Ok(())
+    }
+
+    // Both decisions, once the protocol qualifies: battery temperature,
+    // VBUS, the protocol's own switch, the controller state, type stability.
+    fn ready(&self, input: &Input, now: f64, switched_off: Option<&str>, need: f64) -> Result<(), String> {
         let Some(batt) = input.batt_c else { return Err("电池温度不可读".into()) };
         if self.cold {
             return Err(match self.warm_since {
@@ -192,11 +234,11 @@ impl Boost {
                 None => format!("电池 {batt:.1} ℃ 偏低：原厂策略"),
             });
         }
-        if charger.vbus_mv.is_none() {
+        if input.charger.vbus_mv.is_none() {
             return Err("VBUS 不可读".into());
         }
-        if !enabled {
-            return Err("该协议的优化已关闭".into());
+        if let Some(reason) = switched_off {
+            return Err(reason.into());
         }
         if let Some(reason) = held_by(input.state) {
             return Err(reason.into());
@@ -205,13 +247,55 @@ impl Boost {
         if stable < need {
             return Err(format!("等待充电器类型稳定（{} 秒）", remaining(need - stable)));
         }
+        Ok(())
+    }
+
+    fn eligible(&self, input: &Input, cfg: &Config, now: f64) -> Result<Lease, String> {
+        self.plugged(input, cfg)?;
+        let charger = &input.charger;
+        if matches!(charger.proto, Proto::Pps | Proto::Mipps) {
+            return Err("PPS / 小米快充：原厂策略，OUC 不介入".into());
+        }
+        if self.xiaomi {
+            return Err(XIAOMI.into());
+        }
+        let (mask, enabled, need) = match charger.proto {
+            Proto::Pd => (PD, cfg.boost.pd, PD_STABLE_S),
+            Proto::Qc2 => (QC2, cfg.boost.qc2, QC_STABLE_S),
+            Proto::Qc3a => (QC3, cfg.boost.qc3, QC_STABLE_S),
+            Proto::Qc3b => return Err("QC3 B 类走电荷泵，由 QC3 B 类升压处理".into()),
+            other => return Err(format!("{}：原厂策略", other.label())),
+        };
+        if mask == PD && !charger.auth_readable {
+            return Err("PD 认证状态不可读".into());
+        }
+        self.ready(input, now, (!enabled).then_some("该协议的优化已关闭"), need)?;
         Ok(Lease { mask, values: Values::from(&cfg.boost) })
+    }
+
+    // QC3 class B on the charge pump (docs/13 §3).
+    fn assist(&self, input: &Input, cfg: &Config, now: f64) -> Result<Qc3b, String> {
+        self.plugged(input, cfg)?;
+        let charger = &input.charger;
+        if charger.proto != Proto::Qc3b {
+            return Err("当前充电器不是 QC3 B 类".into());
+        }
+        if charger.path != Path::Cp {
+            return Err("QC3 B 类未走电荷泵通路".into());
+        }
+        if self.xiaomi {
+            return Err(XIAOMI.into());
+        }
+        self.ready(input, now, (!cfg.boost.qc3b).then_some("QC3 B 类升压已关闭"), QC_STABLE_S)?;
+        Ok(Qc3b::from(&cfg.boost))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ASSIST: Qc3b = Qc3b { vmax_mv: 9000, ibus_ma: 2300 };
 
     struct Plug {
         boost: Boost,
@@ -246,25 +330,35 @@ mod tests {
             }
         }
 
-        fn at(&mut self, now: f64) -> Decision {
+        fn at(&mut self, now: f64) -> Plan {
             self.boost.decide(&self.input, &self.cfg, now)
         }
 
-        fn expect(&mut self, now: f64, mask: u32, reason: &str) -> Decision {
-            let decision = self.at(now);
-            match &decision {
-                Decision::Lease(lease) => assert_eq!(lease.mask, mask, "t={now} {decision:?}"),
+        fn expect(&mut self, now: f64, mask: u32, reason: &str) -> Plan {
+            let plan = self.at(now);
+            match &plan.lease {
+                Decision::Lease(lease) => assert_eq!(lease.mask, mask, "t={now} {plan:?}"),
                 Decision::Off(text) => {
-                    assert_eq!(mask, 0, "t={now} {decision:?}");
+                    assert_eq!(mask, 0, "t={now} {plan:?}");
                     assert!(text.contains(reason), "t={now}: {text} lacks {reason}");
                 }
             }
-            decision
+            plan
+        }
+
+        fn expect_assist(&mut self, now: f64, want: Option<Qc3b>, reason: &str) -> Plan {
+            let plan = self.at(now);
+            match (&plan.qc3b, want) {
+                (Assist::On(got), Some(want)) => assert_eq!(*got, want, "t={now}"),
+                (Assist::Off(text), None) => assert!(text.contains(reason), "t={now}: {text} lacks {reason}"),
+                (got, want) => panic!("t={now}: {got:?}, want {want:?}"),
+            }
+            plan
         }
     }
 
-    fn lease(decision: Decision) -> Lease {
-        match decision {
+    fn lease(plan: Plan) -> Lease {
+        match plan.lease {
             Decision::Lease(lease) => lease,
             Decision::Off(reason) => panic!("no lease: {reason}"),
         }
@@ -276,23 +370,23 @@ mod tests {
         p.expect(1000.0, 0, "等待充电器类型稳定（30 秒）");
         p.expect(1029.0, 0, "等待充电器类型稳定（1 秒）");
         let full = lease(p.expect(1030.0, PD, ""));
-        assert_eq!(full.values, Values { pd_in: 2000, pd_chg: 3600, qc2_in: 1600, qc2_chg: 3600, qc3_in: 2000 });
-        assert_eq!(full.reason(), "已提升 PD 固定档：输入 2000 mA，充电 3600 mA");
+        assert_eq!(full.values, Values { pd_in: 3000, pd_chg: 4000, qc2_in: 1800, qc2_chg: 4000, qc3_in: 2000 });
+        assert_eq!(full.reason(), "已提升 PD 固定档：输入 3000 mA，充电 4000 mA");
         p.cfg = p.cfg.set(&["boost.pd_in_ma=1500", "boost.pd_chg_ma=9999", "boost.qc3_in_ma=100"]).unwrap();
         let capped = lease(p.expect(1031.0, PD, ""));
-        assert_eq!((capped.values.pd_in, capped.values.pd_chg, capped.values.qc3_in), (1500, 3600, 500));
+        assert_eq!((capped.values.pd_in, capped.values.pd_chg, capped.values.qc3_in), (1500, 4000, 500));
         // No SOC cutoff: the KPM leaves constant voltage and termination alone.
     }
 
     #[test]
-    fn qc_types_wait_twenty_seconds_and_class_b_stays_stock() {
+    fn qc_types_wait_twenty_seconds_and_class_b_gets_no_buck_lease() {
         let mut p = Plug::new(Proto::Qc3a);
         p.expect(1000.0, 0, "等待");
         p.expect(1020.0, QC3, "");
         p.cfg = p.cfg.set(&["boost.qc3=0"]).unwrap();
         p.expect(1021.0, 0, "该协议的优化已关闭");
         p.plug(Proto::Qc3b);
-        p.expect(1022.0, 0, "QC3 B 类：原厂策略");
+        p.expect(1022.0, 0, "QC3 B 类走电荷泵，由 QC3 B 类升压处理");
         p.plug(Proto::Qc2);
         p.expect(1023.0, 0, "等待充电器类型稳定（20 秒）");
         p.expect(1043.0, QC2, "");
@@ -372,7 +466,7 @@ mod tests {
         for t in [1022.0, 1023.0, 1024.0, 1026.0, 1027.0] {
             p.expect(t, QC2, ""); // 1023 and 1027 fall inside the 2 s spacing
         }
-        p.expect(1028.0, 0, "不再提升");
+        p.expect(1028.0, 0, "60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升");
         p.input.charger.vbus_mv = Some(9000);
         p.input.leased = false;
         p.expect(1100.0, 0, "不再提升");
@@ -416,5 +510,160 @@ mod tests {
         // The stability timer kept running while gated.
         p.input.disabled = false;
         p.expect(1038.0, PD, "");
+    }
+
+    #[test]
+    fn qc3b_assist_waits_twenty_seconds_and_follows_the_config() {
+        let mut p = Plug::new(Proto::Qc3b);
+        let plan = p.expect_assist(1000.0, None, "等待充电器类型稳定（20 秒）");
+        assert_eq!(plan.lease, Decision::Off("QC3 B 类走电荷泵，由 QC3 B 类升压处理".into()));
+        p.expect_assist(1019.0, None, "等待充电器类型稳定（1 秒）");
+        let plan = p.expect_assist(1020.0, Some(ASSIST), "");
+        // The Buck lease never applies on the charge pump.
+        assert!(matches!(plan.lease, Decision::Off(_)), "{plan:?}");
+        p.cfg = p.cfg.set(&["boost.qc3b_vmax_mv=9500", "boost.qc3b_ibus_ma=1500"]).unwrap();
+        p.expect_assist(1021.0, Some(Qc3b { vmax_mv: 9500, ibus_ma: 1500 }), "");
+        p.cfg = p.cfg.set(&["boost.qc3b_vmax_mv=8600", "boost.qc3b_ibus_ma=9999"]).unwrap();
+        p.expect_assist(1022.0, Some(Qc3b { vmax_mv: 8500, ibus_ma: 2500 }), "");
+        let enabled = p.cfg.clone();
+        p.cfg = enabled.set(&["boost.qc3b=0"]).unwrap();
+        p.expect_assist(1023.0, None, "QC3 B 类升压已关闭");
+        p.cfg = enabled.set(&["boost.enabled=0"]).unwrap();
+        p.expect_assist(1024.0, None, "协议提升未开启");
+        p.cfg = enabled.set(&["mode=stock"]).unwrap();
+        p.expect_assist(1025.0, None, "原厂模式");
+        // The Buck protocol switches do not gate it.
+        p.cfg = enabled.set(&["mode=aggressive", "boost.pd=0", "boost.qc2=0", "boost.qc3=0"]).unwrap();
+        p.expect_assist(1026.0, Some(Qc3b { vmax_mv: 8500, ibus_ma: 2500 }), "");
+        p.input.disabled = true;
+        p.expect_assist(1027.0, None, "模块已停用");
+    }
+
+    #[test]
+    fn qc3b_assist_needs_a_class_b_charger_on_the_charge_pump() {
+        let mut p = Plug::new(Proto::Qc2);
+        p.at(1000.0);
+        let plan = p.expect(1020.0, QC2, "");
+        assert_eq!(plan.qc3b, Assist::Off("当前充电器不是 QC3 B 类".into()));
+        for proto in [Proto::Pd, Proto::Pps, Proto::Mipps, Proto::Qc35, Proto::Qc3a, Proto::Dcp, Proto::Unknown] {
+            p.plug(proto);
+            p.expect_assist(1021.0, None, "当前充电器不是 QC3 B 类");
+        }
+        p.plug(Proto::None);
+        p.expect_assist(1022.0, None, "未连接有线充电器");
+        p.plug(Proto::Qc3b);
+        p.input.charger.path = Path::Buck;
+        p.at(1023.0);
+        p.expect_assist(1043.0, None, "QC3 B 类未走电荷泵通路");
+        p.input.charger.path = Path::Cp;
+        p.expect_assist(1044.0, Some(ASSIST), "");
+    }
+
+    #[test]
+    fn qc3b_assist_is_gated_by_the_controller_state() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        for (state, reason) in [
+            (State::Guard, "硬温度保护"), (State::Fallback, "温度读数不足"), (State::Bypass, "旁路供电"),
+            (State::Stock, "原厂模式"), (State::Disabled, "模块已停用"),
+        ] {
+            p.input.state = state;
+            p.expect_assist(1021.0, None, reason);
+        }
+        for state in [State::Idle, State::Full, State::Regulating, State::Holding] {
+            p.input.state = state;
+            p.expect_assist(1022.0, Some(ASSIST), "");
+        }
+    }
+
+    #[test]
+    fn qc3b_assist_keeps_the_cold_and_xiaomi_rules() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        p.input.batt_c = Some(14.9);
+        p.expect_assist(1022.0, None, "电池 14.9 ℃ 偏低");
+        p.input.batt_c = Some(30.0);
+        p.expect_assist(1024.0, None, "30 秒后提升");
+        p.expect_assist(1054.0, Some(ASSIST), "");
+        p.input.batt_c = None;
+        p.expect_assist(1055.0, None, "电池温度不可读");
+        p.input.batt_c = Some(30.0);
+        p.input.charger.vbus_mv = None;
+        p.expect_assist(1056.0, None, "VBUS 不可读");
+        p.input.charger.vbus_mv = Some(9000);
+        p.expect_assist(1058.0, Some(ASSIST), "");
+        // A Xiaomi signal latches until unplug.
+        p.plug(Proto::None);
+        p.at(1102.0);
+        p.plug(Proto::Qc3b);
+        p.input.charger.xiaomi = true;
+        p.at(1104.0);
+        p.input.charger.xiaomi = false;
+        p.expect_assist(1124.0, None, "检测到小米充电器");
+        p.plug(Proto::None);
+        p.at(1126.0);
+        p.plug(Proto::Qc3b);
+        p.at(1128.0);
+        p.expect_assist(1148.0, Some(ASSIST), "");
+    }
+
+    #[test]
+    fn qc3b_collapse_floor_is_six_volts_on_the_charge_pump() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        p.input.leased = true;
+        // Low VBAT: the pump's VBUS rides at 2·VBAT + 300 mV, 7.1 V at 3.4 V.
+        // Healthy, however long it lasts.
+        p.input.charger.vbus_mv = Some(7100);
+        for t in (0..30).map(|i| 1022.0 + 2.0 * f64::from(i)) {
+            p.expect_assist(t, Some(ASSIST), "");
+        }
+        p.input.charger.vbus_mv = Some(6000);
+        for t in [1082.0, 1084.0, 1086.0, 1088.0, 1090.0] {
+            p.expect_assist(t, Some(ASSIST), ""); // at the floor is not below it
+        }
+        // The adapter falling back towards 5 V: four samples end the assist.
+        p.input.charger.vbus_mv = Some(5200);
+        for t in [1092.0, 1093.0, 1094.0, 1096.0, 1097.0] {
+            p.expect_assist(t, Some(ASSIST), ""); // 1093 and 1097 fall inside the 2 s spacing
+        }
+        let plan = p.expect_assist(1098.0, None, "60 秒内 VBUS 低于 6.0 V 达 4 次，本次插入不再提升");
+        assert!(matches!(&plan.lease, Decision::Off(text) if text.contains("低于 6.0 V")), "{plan:?}");
+        p.input.charger.vbus_mv = Some(8800);
+        p.expect_assist(1150.0, None, "不再提升");
+        // Unplugging clears it.
+        p.plug(Proto::None);
+        p.at(1152.0);
+        p.plug(Proto::Qc3b);
+        p.at(1154.0);
+        p.expect_assist(1174.0, Some(ASSIST), "");
+        // Not leased: a sag does not count.
+        p.input.leased = false;
+        p.input.charger.vbus_mv = Some(5000);
+        for t in [1176.0, 1178.0, 1180.0, 1182.0, 1184.0] {
+            p.expect_assist(t, Some(ASSIST), "");
+        }
+    }
+
+    #[test]
+    fn buck_collapse_floor_stays_at_seven_point_six_volts() {
+        let mut p = Plug::new(Proto::Qc3a);
+        p.at(1000.0);
+        p.expect(1020.0, QC3, "");
+        p.input.leased = true;
+        p.input.charger.vbus_mv = Some(7600);
+        for t in [1022.0, 1024.0, 1026.0, 1028.0, 1030.0] {
+            p.expect(t, QC3, "");
+        }
+        // 7.1 V is healthy on the charge pump but a collapse on a 9 V Buck source.
+        p.input.charger.vbus_mv = Some(7100);
+        for t in [1032.0, 1034.0, 1036.0] {
+            p.expect(t, QC3, "");
+        }
+        let plan = p.expect(1038.0, 0, "60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升");
+        assert!(matches!(&plan.qc3b, Assist::Off(text) if text.contains("低于 7.6 V")), "{plan:?}");
     }
 }

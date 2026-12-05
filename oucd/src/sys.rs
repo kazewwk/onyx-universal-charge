@@ -24,9 +24,13 @@ const OP_LOCK: &str = "/data/adb/ouc/operation.lock";
 // The KPM SDK keeps one ctl0 argument buffer per module, so every ksud call
 // (the shell helpers' too) is serialized on this lock.
 const KPM_LOCK: &str = "/data/adb/ouc/kpm.lock";
-// KPM caps (kpm/ouc-control.h): mask, then pd_in pd_chg qc2_in qc2_chg qc3_in.
-const LEASE_CAPS: [u32; 6] = [7, 2000, 3600, 1600, 3600, 2000];
+// KPM caps (kpm/ouc-control.h, docs/13 §2.1): mask, then pd_in pd_chg qc2_in qc2_chg qc3_in.
+const LEASE_CAPS: [u32; 6] = [7, 3000, 4000, 2000, 4000, 2000];
 const LEASE_MIN_MA: u32 = 500;
+// QC3 class B assist (docs/13 §2.3): the only VBUS tiers and IBUS range oucd
+// sends. TTL (8000 ms) and the power cap (20000 mW) are fixed.
+const QC3B_VMAX_MV: [u32; 3] = [8500, 9000, 9500];
+const QC3B_IBUS_MA: [u32; 2] = [1000, 2500];
 
 pub enum Attributes<'a> {
     Private,
@@ -114,7 +118,7 @@ fn allowed_vote(target: &str, vote: &str) -> bool {
     let mut words = vote.split(' ');
     match (target, words.next(), words.next(), words.next(), words.next()) {
         (ICHG_REAL, Some("ouc"), Some("buck"), Some(value), None) => {
-            matches!(decimal(value), Some(0 | 500..=3600))
+            matches!(decimal(value), Some(0 | 500..=4000))
         }
         (ICHG_REAL, Some("ouc"), Some("quick"), Some(value), None) => value
             .split_once('#')
@@ -138,14 +142,26 @@ fn allowed_lease(command: &str) -> bool {
     })
 }
 
+// "qc3b 8000 <vmax_mv> <ibus_ma> 20000" as one argv word.
+fn allowed_qc3b(command: &str) -> bool {
+    let words: Vec<_> = command.split(' ').collect();
+    match words.as_slice() {
+        ["qc3b", "8000", vmax, ibus, "20000"] => {
+            decimal(vmax).is_some_and(|mv| QC3B_VMAX_MV.contains(&mv))
+                && decimal(ibus).is_some_and(|ma| (QC3B_IBUS_MA[0]..=QC3B_IBUS_MA[1]).contains(&ma))
+        }
+        _ => false,
+    }
+}
+
 fn allowed_command(program: &str, args: &[&str]) -> bool {
     match (program, args) {
         ("date", ["-u", "+%Y%m%dT%H%M%SZ"]) | ("ls", ["-lZ", OVERRIDE_DIR]) | ("getprop", []) => true,
         ("getprop", [property]) => property.strip_prefix("init.svc.").is_some_and(service_name),
         ("setprop", ["ctl.restart", name]) => service_name(name),
         (KSUD, ["kpm", "list"]) | (KSUD, ["kpm", "load", KPM_FILE]) => true,
-        (KSUD, ["kpm", "control", "ouc", "off" | "status"]) => true,
-        (KSUD, ["kpm", "control", "ouc", lease]) => allowed_lease(lease),
+        (KSUD, ["kpm", "control", "ouc", "off" | "status" | "qc3b off" | "qc3b-info"]) => true,
+        (KSUD, ["kpm", "control", "ouc", command]) => allowed_lease(command) || allowed_qc3b(command),
         _ => false,
     }
 }

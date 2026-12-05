@@ -228,13 +228,13 @@
       <div id="qc3b-block" hidden>
         <div class="group-title">电荷泵通路 · QC3 B 类升压</div>
         <div class="row" style="padding:6px 0">
-          <div class="grow"><div class="title">QC3 B 类升压</div><div class="desc">原厂往上调电压不生效时，由内核补丁每 2 秒升 200 mV，直到充电器电流或功率到上限；离开条件时退回原电压</div></div>
+          <div class="grow"><div class="title">QC3 B 类升压 <span class="chip warning">实验性</span></div><div class="desc">内核补丁把充电器电压每次抬高 200 mV，提高中低电量时的电流。这台机器实测无法把电压降回去：升压后电流不再随电量自然减小，一直充到接近满电可能触发电池过压保护。默认关闭，只建议电量低于约 70 % 时短时间使用。</div></div>
           <label class="switch"><input type="checkbox" data-key="boost.qc3b" aria-label="QC3 B 类升压" aria-describedby="qc3b-live"><span></span></label>
         </div>
         <div class="field">
           <div class="field-head"><label>电压上限</label><output class="num" id="qc3b-vout">—</output></div>
           <div class="seg" id="qc3b-vseg" role="radiogroup" aria-label="QC3 B 类电压上限"></div>
-          <div class="hint">电压越高，满电流维持得越久（电荷泵 2:1 需要 VBUS 高于两倍电池电压）。9.5 V 是原厂设计上限；功率始终不超过 20 W。</div>
+          <div class="hint">电压越高，满电流维持得越久（电荷泵 2:1 需要 VBUS 高于两倍电池电压）。9.5 V 是原厂设计上限。升压前按 20 W 预估，升压后的电流由充电器自身限流决定，补丁无法再降。</div>
         </div>
         <div id="qc3b-fields"></div>
         <div class="live" id="qc3b-live">—</div>

@@ -642,7 +642,7 @@ function paintBoost(s) {
   if (k && !k.enabled) text = "未启用";
   else if (k && !k.loaded) text = "内核补丁未加载";
   else if (k && !k.hooked) text = "内核补丁未挂钩（签名不符，不做任何修改）";
-  else if (k && k.lease) text = "正在提升" + (k.reason ? " · " + k.reason : "");
+  else if (k && k.lease) text = k.reason || "正在提升";
   else if (k) text = k.reason || "未提升";
   setText("boost-desc", text);
 }

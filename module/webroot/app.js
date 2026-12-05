@@ -235,7 +235,8 @@ function paintOverview(s) {
   const pathName = { cp: "电荷泵", buck: "Buck", none: "—" }[ch.path] || "—";
   const pathEl = $("h-path");
   pathEl.hidden = !online;
-  pathEl.textContent = pathName;
+  const q = s.kpm && s.kpm.qc3b;
+  pathEl.textContent = q && q.active && q.delta_mv ? pathName + " · 升压 +" + q.delta_mv + " mV" : pathName;
   $("h-proto").className = "chip" + (online ? " accent" : "");
   const soc = Number.isFinite(b.soc) ? b.soc : 0;
   setText("h-soc", Number.isFinite(b.soc) ? String(b.soc) : "—");
@@ -798,8 +799,17 @@ function bind() {
   $("tbl").closest("details").addEventListener("toggle", paintTable);
   for (const b of $("cooler-seg").children) b.addEventListener("click", () => command("散热器：" + b.textContent, "cooler", b.dataset.cooler));
   $("bp-toggle").addEventListener("change", (e) => command(e.target.checked ? "已启用旁路供电" : "已关闭旁路供电", "bypass", e.target.checked ? "on" : "off"));
+  // Stock withdraws every OUC change (votes, overrides, boost), so it takes a second tap.
   for (const b of $("mode-seg").children) b.addEventListener("click", () => {
     if (app.cfg && b.dataset.mode === app.cfg.mode) return;
+    if (b.dataset.mode === "stock" && b.dataset.armed !== "1") {
+      b.dataset.armed = "1";
+      b.textContent = "再点确认";
+      setTimeout(() => { b.dataset.armed = ""; b.textContent = "原厂"; }, 4000);
+      return;
+    }
+    b.dataset.armed = "";
+    if (b.dataset.mode === "stock") b.textContent = "原厂";
     command("工作模式：" + b.textContent, "mode", b.dataset.mode);
   });
   for (const b of $("prof-seg").children) b.addEventListener("click", () => { app.prof = b.dataset.prof; renderPolicy(); });

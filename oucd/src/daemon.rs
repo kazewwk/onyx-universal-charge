@@ -101,7 +101,7 @@ fn run_loop(sys: &RealSys) -> io::Result<()> {
             config_seen = Some(stamp);
             match Config::load_origin(sys) {
                 Ok((loaded, origin)) => {
-                    if matches!(origin, Origin::Upgraded | Origin::Migrated) {
+                    if matches!(origin, Origin::Upgraded | Origin::Migrated | Origin::Lifted) {
                         migrate(sys, &mut events, &loaded, origin);
                     }
                     cfg = loaded;
@@ -201,13 +201,17 @@ fn record_error(
 }
 
 // A v2 or migrated v0.1 config is written back once as v3 (the old v0.1
-// file stays). The new mtime makes the next tick reload it as current.
+// file stays), and so is a v0.3 file whose boost caps were lifted: saved with
+// the qc3b fields, it is no longer recognised as v0.3. The new mtime makes
+// the next tick reload it as current.
 fn migrate(sys: &impl Sys, events: &mut EventLog, cfg: &Config, origin: Origin) {
+    let done = match origin {
+        Origin::Migrated => "已迁移 v0.1 协议提升设置，配置升级为第 3 版",
+        Origin::Lifted => "已把 v0.3 的提升上限升到 v0.4 默认值",
+        _ => "配置已升级为第 3 版",
+    };
     match cfg.save(sys) {
-        Ok(()) if origin == Origin::Migrated => {
-            events.add(sys, Level::Info, "config_migrated", "已迁移 v0.1 协议提升设置，配置升级为第 3 版");
-        }
-        Ok(()) => events.add(sys, Level::Info, "config_migrated", "配置已升级为第 3 版"),
+        Ok(()) => events.add(sys, Level::Info, "config_migrated", done),
         Err(err) => events.add(sys, Level::Error, "config_invalid", format!("保存升级后的配置失败，{err}")),
     }
 }
@@ -401,5 +405,21 @@ mod tests {
         assert_eq!(origin, Origin::Current);
         assert!(saved.boost.enabled && sys.exists(config::LEGACY));
         assert_eq!(events.seq, 1);
+    }
+
+    #[test]
+    fn v03_caps_are_lifted_saved_and_logged_once() {
+        let sys = FakeSys::default();
+        let mut events = EventLog::load(&sys);
+        sys.put(config::FILE, br#"{"v":3,"boost":{"enabled":true,"pd":true,"qc2":true,"qc3":true,
+            "pd_in_ma":2000,"pd_chg_ma":3600,"qc2_in_ma":1500,"qc2_chg_ma":3600,"qc3_in_ma":2000}}"#);
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Lifted);
+        migrate(&sys, &mut events, &cfg, origin);
+        events.flush(&sys).unwrap();
+        let (saved, origin) = Config::load_origin(&sys).unwrap();
+        let b = &saved.boost;
+        assert_eq!((origin, b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma), (Origin::Current, 3000, 4000, 1500, 4000));
+        assert_eq!(logged(&sys, "config"), ["config_migrated 已把 v0.3 的提升上限升到 v0.4 默认值"]);
     }
 }

@@ -34,6 +34,9 @@ const QC2_IN_DEFAULT: i32 = 1800;
 // current cap. The 20 W power cap is fixed (boost::QC3B_PMAX_MW).
 const QC3B_VMAX: [i32; 3] = [8500, 9000, 9500];
 const QC3B_IBUS: [i32; 2] = [1000, 2500];
+// v0.3 caps of pd_in, pd_chg, qc2_in, qc2_chg. v0.3 saved every boost field,
+// so a value at its cap there meant "as high as allowed".
+const V03_CAPS: [i32; 4] = [2000, 3600, 1600, 3600];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,6 +146,24 @@ pub struct Boost {
     pub qc3b_ibus_ma: i32,
 }
 
+impl Boost {
+    // A value left at its v0.3 cap takes the 0.4 default; a lower one was the
+    // user's choice and stays. True if anything changed.
+    fn lift_v03_caps(&mut self) -> bool {
+        let defaults = Config::default().boost;
+        let new = [defaults.pd_in_ma, defaults.pd_chg_ma, defaults.qc2_in_ma, defaults.qc2_chg_ma];
+        let fields = [&mut self.pd_in_ma, &mut self.pd_chg_ma, &mut self.qc2_in_ma, &mut self.qc2_chg_ma];
+        let mut lifted = false;
+        for ((value, cap), default) in fields.into_iter().zip(V03_CAPS).zip(new) {
+            if *value == cap {
+                *value = default;
+                lifted = true;
+            }
+        }
+        lifted
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -157,13 +178,17 @@ pub struct Config {
     pub boost: Boost,
 }
 
-// Where a loaded config came from. Upgraded and Migrated are not yet on disk.
+// Where a loaded config came from. Upgraded, Migrated and Lifted are not yet
+// on disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
     Current,
     Default,
     Upgraded,
     Migrated,
+    // A v3 file from v0.3 with boost values at the old caps, raised to the
+    // 0.4 defaults.
+    Lifted,
 }
 
 impl Default for Config {
@@ -212,20 +237,24 @@ impl Config {
         Self::load_origin(sys).map(|(cfg, _)| cfg)
     }
 
-    // A v2 file gains the boost defaults, and a v3 file written before 0.4
-    // gains the qc3b defaults (still v3). A missing or v2 file also takes the
-    // v0.1 boost settings, once: the daemon saves the result as v3.
+    // A v2 file gains the boost defaults. A v3 file written by v0.3 (its boost
+    // has no qc3b key) gains the qc3b defaults and, once, the 0.4 caps for
+    // values left at the v0.3 caps; it stays v3. A missing or v2 file also
+    // takes the v0.1 boost settings, once. The daemon saves these results.
     pub fn load_origin(sys: &impl Sys) -> io::Result<(Self, Origin)> {
         let file = optional(sys.read_bytes(FILE))?;
         let mut full = json!(Self::default());
+        let mut from_v03 = false;
         if let Some(bytes) = &file {
             let patch: Value = serde_json::from_slice(bytes)
                 .map_err(|err| invalid(format!("无法读取配置：{err}")))?;
+            from_v03 = patch.get("boost").map_or(true, |boost| boost.get("qc3b").is_none());
             overlay(&mut full, patch);
         }
         let mut cfg = Self::decode(full)?;
         if file.is_some() && cfg.v == VERSION {
-            return Ok((cfg, Origin::Current));
+            let lifted = from_v03 && cfg.boost.lift_v03_caps();
+            return Ok((cfg, if lifted { Origin::Lifted } else { Origin::Current }));
         }
         cfg.v = VERSION;
         let origin = match Legacy::read(sys) {
@@ -534,20 +563,60 @@ mod tests {
         }
     }
 
+    // As v0.3 saved it: every v0.3 boost field, no qc3b key.
+    fn v03_file(pd_in: i32) -> String {
+        format!(r#"{{"v":3,"mode":"aggressive","boost":{{"enabled":true,"pd":true,"qc2":false,"qc3":true,
+            "pd_in_ma":{pd_in},"pd_chg_ma":3600,"qc2_in_ma":1600,"qc2_chg_ma":3600,"qc3_in_ma":2000}}}}"#)
+    }
+
     #[test]
-    fn v3_file_without_qc3b_fields_takes_the_defaults_and_stays_v3() {
+    fn v03_file_at_the_old_caps_takes_the_new_defaults_once() {
         let sys = FakeSys::default();
-        // As v0.3 saved it: every v0.3 field present, the old caps kept.
-        sys.put(FILE, br#"{"v":3,"boost":{"enabled":true,"pd":true,"qc2":true,"qc3":true,
-            "pd_in_ma":2000,"pd_chg_ma":3600,"qc2_in_ma":1600,"qc2_chg_ma":3600,"qc3_in_ma":2000}}"#);
+        sys.put(FILE, v03_file(2000));
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Lifted);
+        let b = &cfg.boost;
+        assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (3000, 4000, 1800, 4000, 2000));
+        // Everything else is kept; the qc3b fields take their defaults.
+        assert_eq!((cfg.mode, b.enabled, b.pd, b.qc2, b.qc3), (Mode::Aggressive, true, true, false, true));
+        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (true, 9000, 2300));
+        // Saved with the qc3b fields it is a 0.4 file: no second lift.
+        cfg.save(&sys).unwrap();
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!((origin, cfg.boost.pd_in_ma, cfg.boost.qc2_in_ma), (Origin::Current, 3000, 1800));
+    }
+
+    #[test]
+    fn v03_values_below_the_old_caps_are_kept() {
+        let sys = FakeSys::default();
+        sys.put(FILE, v03_file(1500));
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Lifted);
+        let b = &cfg.boost;
+        assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma), (1500, 4000, 1800, 4000));
+        // Nothing at a cap: nothing to lift, nothing to save.
+        sys.put(FILE, br#"{"v":3,"boost":{"pd_in_ma":1500,"pd_chg_ma":3000,"qc2_in_ma":1200,"qc2_chg_ma":3599}}"#);
         let (cfg, origin) = Config::load_origin(&sys).unwrap();
         assert_eq!(origin, Origin::Current);
         let b = &cfg.boost;
-        assert_eq!((b.enabled, b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma), (true, 2000, 3600, 1600));
-        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (true, 9000, 2300));
-        sys.put(FILE, br#"{"v":3,"boost":{"qc3b":false,"qc3b_vmax_mv":9100,"qc3b_ibus_ma":3000}}"#);
-        let b = Config::load(&sys).unwrap().boost;
-        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9000, 2500));
+        assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma), (1500, 3000, 1200, 3599));
+    }
+
+    #[test]
+    fn a_04_file_at_the_old_cap_values_stays() {
+        let sys = FakeSys::default();
+        let saved = Config::default()
+            .set(&["boost.pd_in_ma=2000", "boost.pd_chg_ma=3600", "boost.qc2_in_ma=1600", "boost.qc2_chg_ma=3600"])
+            .unwrap();
+        saved.save(&sys).unwrap();
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!(origin, Origin::Current);
+        let b = &cfg.boost;
+        assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma), (2000, 3600, 1600, 3600));
+        sys.put(FILE, br#"{"v":3,"boost":{"qc3b":false,"pd_in_ma":2000,"qc3b_vmax_mv":9100,"qc3b_ibus_ma":3000}}"#);
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        let b = &cfg.boost;
+        assert_eq!((origin, b.pd_in_ma, b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (Origin::Current, 2000, false, 9000, 2500));
         sys.put(FILE, br#"{"v":3,"boost":{"qc3b":"yes"}}"#);
         assert!(Config::load(&sys).is_err());
     }

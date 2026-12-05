@@ -13,12 +13,15 @@ use crate::controller::State;
 // Xiaomi chargers read as plain PD until verification finishes.
 const PD_STABLE_S: f64 = 30.0;
 const QC_STABLE_S: f64 = 20.0;
-// A 9 V source sagging this low is collapsing (MCA's own non-compliant QC
-// check uses 7.2 V). Four low samples within the window end boosting for
-// this plug-in; one sample per v0.1 sampling period counts. On the QC3 B
-// charge pump VBUS sits near 2·VBAT + 300 mV before the assist raises it,
-// so this stays a collapse detector, not a regulation target.
-const COLLAPSE_MV: i64 = 7600;
+// A source sagging below its path's floor is collapsing. Buck 9 V protocols:
+// 7.6 V (MCA's own non-compliant QC check uses 7.2 V). QC3 B charge pump:
+// VBUS rides at 2·VBAT + 300 mV (about 7.1 V at VBAT 3.4 V) and the pump
+// needs more than 2·VBAT (≥ 6.3 V even at 3.0 V), while an adapter that
+// gives up falls back towards 5 V: 6.0 V. Four low samples within the
+// window end boosting for this plug-in; one sample per v0.1 sampling period
+// counts.
+const COLLAPSE_BUCK_MV: i64 = 7600;
+const COLLAPSE_CP_MV: i64 = 6000;
 const COLLAPSE_COUNT: usize = 4;
 const COLLAPSE_WINDOW_S: f64 = 60.0;
 const COLLAPSE_SPACING_S: f64 = 2.0;
@@ -123,13 +126,18 @@ pub struct Boost {
     since: f64,
     xiaomi: bool,
     collapses: Vec<f64>,
-    cooldown: bool,
+    // The floor (mV) VBUS fell below four times: no boost until unplug.
+    cooldown: Option<i64>,
     cold: bool,
     warm_since: Option<f64>,
 }
 
 fn remaining(seconds: f64) -> u32 {
     seconds.ceil().max(1.0) as u32
+}
+
+fn collapse_mv(path: Path) -> i64 {
+    if path == Path::Cp { COLLAPSE_CP_MV } else { COLLAPSE_BUCK_MV }
 }
 
 fn held_by(state: State) -> Option<&'static str> {
@@ -183,13 +191,14 @@ impl Boost {
             }
             _ => self.warm_since = None,
         }
-        let low = charger.vbus_mv.is_some_and(|mv| mv < COLLAPSE_MV);
+        let floor = collapse_mv(charger.path);
+        let low = charger.vbus_mv.is_some_and(|mv| mv < floor);
         let spaced = self.collapses.last().map_or(true, |last| now - last >= COLLAPSE_SPACING_S);
-        if !self.cooldown && input.leased && low && spaced {
+        if self.cooldown.is_none() && input.leased && low && spaced {
             self.collapses.retain(|at| now - at < COLLAPSE_WINDOW_S);
             self.collapses.push(now);
             if self.collapses.len() >= COLLAPSE_COUNT {
-                self.cooldown = true;
+                self.cooldown = Some(floor);
                 self.collapses.clear();
             }
         }
@@ -209,8 +218,8 @@ impl Boost {
         if !input.charger.online {
             return Err("未连接有线充电器".into());
         }
-        if self.cooldown {
-            return Err("60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升".into());
+        if let Some(mv) = self.cooldown {
+            return Err(format!("60 秒内 VBUS 低于 {:.1} V 达 4 次，本次插入不再提升", mv as f64 / 1000.0));
         }
         Ok(())
     }
@@ -457,7 +466,7 @@ mod tests {
         for t in [1022.0, 1023.0, 1024.0, 1026.0, 1027.0] {
             p.expect(t, QC2, ""); // 1023 and 1027 fall inside the 2 s spacing
         }
-        p.expect(1028.0, 0, "不再提升");
+        p.expect(1028.0, 0, "60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升");
         p.input.charger.vbus_mv = Some(9000);
         p.input.leased = false;
         p.expect(1100.0, 0, "不再提升");
@@ -569,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn qc3b_assist_keeps_the_cold_collapse_and_xiaomi_rules() {
+    fn qc3b_assist_keeps_the_cold_and_xiaomi_rules() {
         let mut p = Plug::new(Proto::Qc3b);
         p.at(1000.0);
         p.expect_assist(1020.0, Some(ASSIST), "");
@@ -583,16 +592,9 @@ mod tests {
         p.input.batt_c = Some(30.0);
         p.input.charger.vbus_mv = None;
         p.expect_assist(1056.0, None, "VBUS 不可读");
-        // A QC3 B lease counts as leased: four sags end the assist.
-        p.input.charger.vbus_mv = Some(7500);
-        p.input.leased = true;
-        for t in [1060.0, 1062.0, 1064.0] {
-            p.expect_assist(t, Some(ASSIST), "");
-        }
-        p.expect_assist(1066.0, None, "不再提升");
-        p.input.charger.vbus_mv = Some(8800);
-        p.expect_assist(1100.0, None, "不再提升");
-        // Unplugging clears the cooldown; a Xiaomi signal latches until unplug.
+        p.input.charger.vbus_mv = Some(9000);
+        p.expect_assist(1058.0, Some(ASSIST), "");
+        // A Xiaomi signal latches until unplug.
         p.plug(Proto::None);
         p.at(1102.0);
         p.plug(Proto::Qc3b);
@@ -605,5 +607,63 @@ mod tests {
         p.plug(Proto::Qc3b);
         p.at(1128.0);
         p.expect_assist(1148.0, Some(ASSIST), "");
+    }
+
+    #[test]
+    fn qc3b_collapse_floor_is_six_volts_on_the_charge_pump() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        p.input.leased = true;
+        // Low VBAT: the pump's VBUS rides at 2·VBAT + 300 mV, 7.1 V at 3.4 V.
+        // Healthy, however long it lasts.
+        p.input.charger.vbus_mv = Some(7100);
+        for t in (0..30).map(|i| 1022.0 + 2.0 * f64::from(i)) {
+            p.expect_assist(t, Some(ASSIST), "");
+        }
+        p.input.charger.vbus_mv = Some(6000);
+        for t in [1082.0, 1084.0, 1086.0, 1088.0, 1090.0] {
+            p.expect_assist(t, Some(ASSIST), ""); // at the floor is not below it
+        }
+        // The adapter falling back towards 5 V: four samples end the assist.
+        p.input.charger.vbus_mv = Some(5200);
+        for t in [1092.0, 1093.0, 1094.0, 1096.0, 1097.0] {
+            p.expect_assist(t, Some(ASSIST), ""); // 1093 and 1097 fall inside the 2 s spacing
+        }
+        let plan = p.expect_assist(1098.0, None, "60 秒内 VBUS 低于 6.0 V 达 4 次，本次插入不再提升");
+        assert!(matches!(&plan.lease, Decision::Off(text) if text.contains("低于 6.0 V")), "{plan:?}");
+        p.input.charger.vbus_mv = Some(8800);
+        p.expect_assist(1150.0, None, "不再提升");
+        // Unplugging clears it.
+        p.plug(Proto::None);
+        p.at(1152.0);
+        p.plug(Proto::Qc3b);
+        p.at(1154.0);
+        p.expect_assist(1174.0, Some(ASSIST), "");
+        // Not leased: a sag does not count.
+        p.input.leased = false;
+        p.input.charger.vbus_mv = Some(5000);
+        for t in [1176.0, 1178.0, 1180.0, 1182.0, 1184.0] {
+            p.expect_assist(t, Some(ASSIST), "");
+        }
+    }
+
+    #[test]
+    fn buck_collapse_floor_stays_at_seven_point_six_volts() {
+        let mut p = Plug::new(Proto::Qc3a);
+        p.at(1000.0);
+        p.expect(1020.0, QC3, "");
+        p.input.leased = true;
+        p.input.charger.vbus_mv = Some(7600);
+        for t in [1022.0, 1024.0, 1026.0, 1028.0, 1030.0] {
+            p.expect(t, QC3, "");
+        }
+        // 7.1 V is healthy on the charge pump but a collapse on a 9 V Buck source.
+        p.input.charger.vbus_mv = Some(7100);
+        for t in [1032.0, 1034.0, 1036.0] {
+            p.expect(t, QC3, "");
+        }
+        let plan = p.expect(1038.0, 0, "60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升");
+        assert!(matches!(&plan.qc3b, Assist::Off(text) if text.contains("低于 7.6 V")), "{plan:?}");
     }
 }

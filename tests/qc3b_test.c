@@ -581,8 +581,8 @@ static void test_down(void)
     sim_prime(&m, 8600, 8600);
     m.r.ibus_ma = 2500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && !m.set_volt_calls && m.v.cur_adp_volt == 8600,
-           "never below base: no step at base");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && !m.set_volt_calls && m.v.cur_adp_volt == 8600,
+           "never below base: no step at base, IBUS over the cap reads hold 15");
 
     sim_prime(&m, 8400, 8800);
     m.lease.limits.vmax_mv = 8500;
@@ -600,8 +600,8 @@ static void test_down(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8800, "base above vmax: reason 12, not 9");
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 1,
-           "base above vmax, at base: reason 12, no step");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 8800 && m.set_volt_calls == 1,
+           "base above vmax, at base: no step, reason 14 (0.2.1 said 12)");
 
     /* M1: measured VBUS over vmax + 200 */
     sim_prime(&m, 8400, 8800);
@@ -649,8 +649,8 @@ static void test_down(void)
     EXPECT(m.v.cur_adp_volt == 8400 && m.set_volt_calls == 3, "consecutive downs: 8400");
     sim_after(&m, 700);
     sim_after(&m, 700);
-    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 3,
-           "consecutive downs: stop at base");
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_IBUS && m.v.cur_adp_volt == 8400 && m.set_volt_calls == 3,
+           "consecutive downs: stop at base (reason 15)");
 
     sim_prime(&m, 8400, 8800);
     m.ibus_per_step_ma = 0;
@@ -662,6 +662,98 @@ static void test_down(void)
     EXPECT(m.plan.reason == OUC_QC3B_R_INTERVAL && m.v.cur_adp_volt == 8600, "after a down, up waits 2 s");
     sim_after(&m, 600);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800, "... and steps at 2 s");
+}
+
+enum { D_CUR, D_VBUS, D_IBUS, D_POWER, D_IBAT, D_VBAT };
+
+/* One leased round at 8800 (session base `base_mv`) with one down cause; returns the reason. */
+static int down_round(struct sim *m, int base_mv, int cause)
+{
+    sim_prime(m, base_mv, 8800);
+    m->lease.limits.pmax_mw = 22000;
+    if (cause == D_CUR)
+        m->lease.limits.vmax_mv = 8700;
+    else if (cause == D_VBUS)
+        m->r.vbus_mv = 9201;      /* > vmax 9000 + 200 */
+    else if (cause == D_IBUS)
+        m->r.ibus_ma = 2401;      /* > 2300 + 100 */
+    else if (cause == D_POWER) {
+        m->lease.limits.pmax_mw = 20000;
+        m->r.ibus_ma = 2300;      /* 8700 x 2300 = 20.01 W, IBUS under cap + 100 */
+    } else if (cause == D_IBAT)
+        m->r.ibat_ma = 5001;
+    else
+        m->r.vbat_mv = 4450;      /* fv 4480 - 30 */
+    sim_round(m);
+    return m->plan.reason;
+}
+
+/* 0.2.2: a down cause with nothing to step down (not raised) reports the hold of the same limit. */
+static void test_unraised_down(void)
+{
+    static const struct {
+        int cause, down, hold;
+        const char *raised, *unraised;
+    } cases[] = {
+        { D_CUR, OUC_QC3B_R_DOWN_BUS, OUC_QC3B_R_HOLD_VMAX, "raised, cur > vmax: down 9", "at base, cur > vmax: 14" },
+        { D_VBUS, OUC_QC3B_R_DOWN_BUS, OUC_QC3B_R_HOLD_VMAX, "raised, VBUS > vmax + 200: down 9",
+          "at base, VBUS > vmax + 200: 14" },
+        { D_IBUS, OUC_QC3B_R_DOWN_BUS, OUC_QC3B_R_HOLD_IBUS, "raised, IBUS over: down 9", "at base, IBUS over: 15" },
+        { D_POWER, OUC_QC3B_R_DOWN_BUS, OUC_QC3B_R_HOLD_POWER, "raised, power over: down 9",
+          "at base, power over: 16" },
+        { D_IBAT, OUC_QC3B_R_DOWN_BATT, OUC_QC3B_R_HOLD_IBAT, "raised, IBAT over: down 10", "at base, IBAT over: 17" },
+        { D_VBAT, OUC_QC3B_R_DOWN_BATT, OUC_QC3B_R_HOLD_VBAT, "raised, VBAT at fv - 30: down 10",
+          "at base, VBAT at fv - 30: 18" },
+    };
+    struct sim m;
+    unsigned int i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        EXPECT(down_round(&m, 8400, cases[i].cause) == cases[i].down && m.v.cur_adp_volt == 8600 &&
+                   m.set_volt_calls == 1,
+               cases[i].raised);
+        EXPECT(down_round(&m, 8800, cases[i].cause) == cases[i].hold && !m.plan.target_mv && !m.set_volt_calls &&
+                   m.v.cur_adp_volt == 8800,
+               cases[i].unraised);
+    }
+
+    /* Field case (0.2.1 run 2): stock record 2 x 4.41 V + 300 = 9126 above the lease vmax 9000. */
+    sim_init(&m, 9126);
+    m.v.fv_mv = 4500;
+    m.r.vbus_mv = 8930;
+    m.r.vbat_mv = 4406;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.plan.target_mv && !m.set_volt_calls && m.s.base_mv == 9126 &&
+               m.v.cur_adp_volt == 9126,
+           "field case: cur = base 9126 > vmax 9000, good readings: 14, no step (0.2.1 said 12)");
+    m.r.ibus_ma = 700;
+    m.r.ibat_ma = 1200;
+    m.r.vbat_mv = 4438;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "... stays 14 as IBUS and IBAT fall");
+    m.readings_ok = 0;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "... and without readings");
+
+    sim_init(&m, 9126);
+    m.lease.limits.vmax_mv = 9500;
+    m.v.fv_mv = 4500;
+    m.r.vbus_mv = 8930;
+    m.r.vbat_mv = 4406;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9326 && m.set_volt_calls == 1,
+           "same with vmax 9500: up to 9326 (9326 x 1800 <= 20 W, IBAT 3500 < 5000, VBAT 4406 < 4420)");
+
+    /* Raised above a base over vmax: walks back as 12, then holds as 14 at base. */
+    sim_prime(&m, 9126, 9326);
+    m.v.fv_mv = 4500;
+    m.r.vbat_mv = 4406;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_RETURN && m.v.cur_adp_volt == 9126 && m.set_volt_calls == 1,
+           "raised 9326 over base 9126 > vmax 9000: back to base (12)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9126 && m.set_volt_calls == 1,
+           "at base: 14");
 }
 
 static void test_return(void)
@@ -1272,6 +1364,7 @@ int main(void)
     test_up_sequence();
     test_up_limits();
     test_down();
+    test_unraised_down();
     test_return();
     test_read_failures();
     test_sessions();

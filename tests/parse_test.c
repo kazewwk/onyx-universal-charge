@@ -185,8 +185,8 @@ static void test_version(void)
     struct ouc_request r;
 
     EXPECT(parse("version", &r) == OUC_VERSION && cleared(&r), "version");
-    EXPECT(OUC_KPM_VERSION_CODE == 201, "KPM 0.2.1 answers 201 (major * 10000 + minor * 100 + patch)");
-    EXPECT(strcmp(OUC_KPM_VERSION_STRING, "0.2.1") == 0, "KPM_VERSION string built from the same numbers");
+    EXPECT(OUC_KPM_VERSION_CODE == 202, "KPM 0.2.2 answers 202 (major * 10000 + minor * 100 + patch)");
+    EXPECT(strcmp(OUC_KPM_VERSION_STRING, "0.2.2") == 0, "KPM_VERSION string built from the same numbers");
     EXPECT(parse("version ", &r) == OUC_INVALID && parse("versions", &r) == OUC_INVALID &&
                parse("Version", &r) == OUC_INVALID && parse("version 1", &r) == OUC_INVALID,
            "version variants rejected");

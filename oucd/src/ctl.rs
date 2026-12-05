@@ -16,7 +16,8 @@ use crate::thermal::{crypto, install, patch, stock};
 
 enum Response {
     Json(Value),
-    Csv(String),
+    // CSV or plain text, printed as is.
+    Text(String),
 }
 
 impl From<Value> for Response {
@@ -31,7 +32,7 @@ pub fn run(sys: &RealSys, args: &[&str]) -> ExitCode {
     let mut stdout = io::stdout().lock();
     let written = match response {
         Response::Json(value) => writeln!(stdout, "{value}"),
-        Response::Csv(csv) => stdout.write_all(csv.as_bytes()),
+        Response::Text(text) => stdout.write_all(text.as_bytes()),
     };
     if written.is_ok() { exit } else { ExitCode::FAILURE }
 }
@@ -43,9 +44,10 @@ fn dispatch(sys: &RealSys, args: &[&str]) -> io::Result<Response> {
             value["ok"] = json!(true);
             Ok(value.into())
         }
+        ["summary"] => Ok(Response::Text(summary(&status::latest(sys).1))),
         ["history" | "events", tail @ ..] => {
             if args[0] == "history" {
-                Ok(Response::Csv(status::history(sys, row_count(tail, status::HISTORY_ROWS)?)))
+                Ok(Response::Text(status::history(sys, row_count(tail, status::HISTORY_ROWS)?)))
             } else {
                 let n = row_count(tail, status::EVENT_ROWS)?;
                 Ok(json!(status::events(sys, n)).into())
@@ -107,7 +109,7 @@ pub fn restore(sys: &RealSys) -> io::Result<()> {
 fn restore_locked(sys: &impl Sys) -> io::Result<()> {
     let mut events = EventLog::load(sys);
     let release = actuator::release(sys).map_err(|err| context("撤销充电投票失败", err));
-    let lease_off = kpm::off(sys).map_err(|err| context("撤销协议提升租约失败", err));
+    let lease_off = kpm::off(sys, None).map_err(|err| context("撤销协议提升租约失败", err));
     let removed = install::remove_all(sys, &mut events)
         .map(|_| ()).map_err(|err| context("撤回温控覆盖失败", err));
     let restarted = install::restart(sys).map_err(|err| context("重启温控服务失败", err));
@@ -123,6 +125,62 @@ fn restore_locked(sys: &impl Sys) -> io::Result<()> {
     result.and(logged)
 }
 
+// `ctl summary`: the module action's lines, from the published status, with
+// the labels module/action.sh uses.
+fn summary(s: &Value) -> String {
+    let text = |value: &Value| value.as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+    let dash = |value: Option<String>| value.unwrap_or_else(|| "—".into());
+    let state = if s["daemon"]["state"] == "stopped" {
+        Some("守护进程未运行".to_owned())
+    } else {
+        text(&s["state"]).map(|state| {
+            let label = match state.as_str() {
+                "idle" => Some("待机"),
+                "full" => Some("场景电流上限"),
+                "regulating" => Some("调节中"),
+                "holding" => Some("保持电流"),
+                "bypass" => Some("旁路供电"),
+                "guard" => Some("硬温度保护"),
+                "fallback" => Some("兜底限流"),
+                "stock" => Some("原厂模式"),
+                "disabled" => Some("模块停用"),
+                _ => None,
+            };
+            label.map_or(state, str::to_owned)
+        })
+    };
+    let power = s["charger"]["power_mw"].as_i64().map(|mw| format!("{mw} mW"));
+    let limiter = text(&s["control"]["limiter"]).map(|limiter| {
+        let label = match limiter.as_str() {
+            "batt" => Some("电池"),
+            "chg" => Some("充电芯片"),
+            "conn" => Some("USB 接口"),
+            "skin" => Some("机身"),
+            "soc" => Some("高电量"),
+            "max" => Some("场景电流上限"),
+            "envelope" => Some("兜底曲线"),
+            "none" => Some("无"),
+            _ => None,
+        };
+        label.map_or(limiter, str::to_owned)
+    });
+    let kpm = &s["kpm"];
+    let boost = if kpm["lease"] == true { "正在提升" } else { "未提升" };
+    let mut out = format!(
+        "智能温控 {} · 输入功率 {} · 限制因素 {}\n快充提升 {boost} · {}\n",
+        dash(state), dash(power), dash(limiter), dash(text(&kpm["reason"])),
+    );
+    let qc3b = &kpm["qc3b"];
+    let reason = dash(text(&qc3b["reason"]));
+    if qc3b["active"] == true {
+        let delta = dash(qc3b["delta_mv"].as_u64().map(|mv| mv.to_string()));
+        let _ = writeln!(out, "QC3 B 升压 已抬高 {delta} mV · {reason}");
+    } else if qc3b["lease"] == true {
+        let _ = writeln!(out, "QC3 B 升压 待命 · {reason}");
+    }
+    out
+}
+
 fn context(operation: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{operation}，{err}"))
 }
@@ -131,7 +189,11 @@ fn diag(sys: &impl Sys) -> io::Result<String> {
     let stamp = sys.command("date", &["-u", "+%Y%m%dT%H%M%SZ"])
         .map_err(|err| context("无法取得诊断时间", err))?;
     let path = format!("{DIAG_PREFIX}{}.txt", stamp.trim());
-    let current = status::latest(sys).1;
+    let mut current = status::latest(sys).1;
+    // The foreground app is private and not needed to diagnose charging.
+    if let Some(scene) = current.get_mut("scene").and_then(Value::as_object_mut) {
+        scene.remove("top_pkg");
+    }
     let config = Config::load(sys).map_or_else(
         |err| json!({"error": err.to_string()}),
         |cfg| json!(cfg),
@@ -213,15 +275,53 @@ mod tests {
     }
 
     #[test]
-    fn diag_reports_the_kernel_boost_state() {
+    fn diag_reports_the_kernel_boost_state_without_private_details() {
         let sys = FakeSys::default();
         sys.reply("date -u +%Y%m%dT%H%M%SZ", Some("20261204T000000Z\n"));
-        sys.reply(&format!("{KSUD} kpm list"), Some("ouc\n"));
+        sys.reply(&format!("{KSUD} kpm list"), Some("other_module\nouc\n"));
         sys.reply(&format!("{KSUD} kpm control ouc status"), Some("1287"));
+        sys.reply(&format!("{KSUD} kpm control ouc version"), Some("200"));
+        sys.put("/dev/ouc/status.json", br#"{"ts":0,"daemon":{"state":"running"},"scene":{"active":"game","top_pkg":"com.example.game"}}"#);
         let path = diag(&sys).unwrap();
         assert_eq!(path, format!("{DIAG_PREFIX}20261204T000000Z.txt"));
         let report = sys.read(&path).unwrap();
         assert!(report.contains("[协议提升 KPM]") && report.contains("\"applied\": 5"), "{report}");
+        assert!(report.contains("\"list\": \"ouc\"") && report.contains("\"version\": 200"), "{report}");
+        assert!(!report.contains("other_module"), "{report}");
+        assert!(report.contains("\"active\": \"game\"") && !report.contains("top_pkg"), "{report}");
+        assert!(!report.contains("com.example.game"), "{report}");
         assert!(report.contains("\"boost\""));
+    }
+
+    #[test]
+    fn summary_prints_the_action_lines() {
+        let regulating = json!({
+            "daemon": {"state": "running"}, "state": "regulating", "charger": {"power_mw": 27450},
+            "control": {"limiter": "skin"},
+            "kpm": {"lease": true, "reason": "已提升 QC2：输入 1800 mA，充电 4000 mA",
+                "qc3b": {"lease": false, "active": false, "delta_mv": null, "reason": "当前充电器不是 QC3 B 类"}}
+        });
+        assert_eq!(summary(&regulating), "智能温控 调节中 · 输入功率 27450 mW · 限制因素 机身\n\
+            快充提升 正在提升 · 已提升 QC2：输入 1800 mA，充电 4000 mA\n");
+        let assisting = json!({
+            "daemon": {"state": "running"}, "state": "full", "charger": {"power_mw": null},
+            "control": {"limiter": "max"},
+            "kpm": {"lease": false, "reason": "QC3 B 类走电荷泵，由 QC3 B 类升压处理",
+                "qc3b": {"lease": true, "active": true, "delta_mv": 600, "reason": "升压中"}}
+        });
+        assert_eq!(summary(&assisting), "智能温控 场景电流上限 · 输入功率 — · 限制因素 场景电流上限\n\
+            快充提升 未提升 · QC3 B 类走电荷泵，由 QC3 B 类升压处理\nQC3 B 升压 已抬高 600 mV · 升压中\n");
+        let standby = json!({
+            "daemon": {"state": "running"}, "state": "holding", "charger": {"power_mw": -5},
+            "control": {"limiter": "envelope"},
+            "kpm": {"lease": false, "reason": "",
+                "qc3b": {"lease": true, "active": false, "delta_mv": null, "reason": "未租约"}}
+        });
+        assert_eq!(summary(&standby), "智能温控 保持电流 · 输入功率 -5 mW · 限制因素 兜底曲线\n\
+            快充提升 未提升 · —\nQC3 B 升压 待命 · 未租约\n");
+        // Without a running daemon: the placeholder status.
+        let sys = FakeSys::default();
+        assert_eq!(summary(&status::latest(&sys).1), "智能温控 守护进程未运行 · 输入功率 — · 限制因素 无\n\
+            快充提升 未提升 · 温控守护进程未运行\n");
     }
 }

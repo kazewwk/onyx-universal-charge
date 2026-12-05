@@ -6,6 +6,8 @@ use crate::controller::Vote;
 use crate::sys::{optional, Mutation, Sys, ENABLE, ENABLE_REAL, ICHG, ICHG_REAL};
 
 const QUICK_RELEASE: u32 = 22000;
+// The highest Buck vote (the allowlist cap, the stock Buck default).
+const BUCK_CEILING_MA: u32 = 4000;
 const HEARTBEAT_S: f64 = 30.0;
 
 fn send(sys: &impl Sys, alias: &str, resolved: &str, value: &str) -> io::Result<()> {
@@ -75,7 +77,10 @@ impl Actuator {
 
         let (buck, cp) = match vote {
             Vote::Limit(Path::Buck, ma) => (ma, QUICK_RELEASE),
-            Vote::Limit(Path::Cp, ma) => (0, ma),
+            // Charge-pump protocols charge through the Buck before the pump
+            // starts and after it stops: cap that phase too, while the limit
+            // is below the Buck ceiling (at or above it the Buck vote is moot).
+            Vote::Limit(Path::Cp, ma) => (if ma < BUCK_CEILING_MA { ma } else { 0 }, ma),
             _ => (0, QUICK_RELEASE),
         };
         let mut write = |path, ma| self.write_path(sys, path, ma, force, now);
@@ -199,5 +204,31 @@ mod tests {
         let votes = sys.votes.borrow();
         assert_eq!(votes[0].1, "ouc quick 22000#22000");
         assert_eq!(votes[1].1, "ouc buck 1500");
+    }
+
+    fn drained(sys: &FakeSys) -> Vec<String> {
+        sys.votes.borrow_mut().drain(..).map(|(_, vote)| vote).collect()
+    }
+
+    #[test]
+    fn charge_pump_limits_cap_the_buck_phase_below_its_ceiling() {
+        let sys = FakeSys::default();
+        let mut actuator = Actuator::default();
+        let cp = (true, Path::Cp);
+        actuator.apply(&sys, Vote::Limit(Path::Cp, 3000), cp, false, 0.0).unwrap();
+        assert_eq!(drained(&sys), ["ouc buck 3000", "ouc quick 3000#3000", "ouc all 1"]);
+        // The guard's charge-pump floor.
+        actuator.apply(&sys, Vote::Limit(Path::Cp, 2000), cp, false, 1.0).unwrap();
+        assert_eq!(drained(&sys), ["ouc buck 2000", "ouc quick 2000#2000"]);
+        assert_eq!(actuator.applied_ma(Path::Cp), Some(2000));
+        // At or above the Buck ceiling the Buck vote is released.
+        actuator.apply(&sys, Vote::Limit(Path::Cp, 4000), cp, true, 2.0).unwrap();
+        assert_eq!(drained(&sys), ["ouc buck 0", "ouc quick 4000#4000", "ouc all 1"]);
+        actuator.apply(&sys, Vote::Limit(Path::Cp, 3999), cp, true, 3.0).unwrap();
+        assert_eq!(drained(&sys), ["ouc buck 3999", "ouc quick 3999#3999", "ouc all 1"]);
+        // Release frees both.
+        actuator.apply(&sys, Vote::Release, cp, false, 4.0).unwrap();
+        assert_eq!(drained(&sys), ["ouc buck 0", "ouc quick 22000#22000"]);
+        assert_eq!(actuator.applied_ma(Path::Cp), None);
     }
 }

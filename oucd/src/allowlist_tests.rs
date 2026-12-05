@@ -62,6 +62,7 @@ fn allowlist_checks_command_argv() {
         (KSUD, &["kpm", "load", "/data/adb/modules/ouc/ouc.kpm"]),
         (KSUD, &["kpm", "control", "ouc", "off"]),
         (KSUD, &["kpm", "control", "ouc", "status"]),
+        (KSUD, &["kpm", "control", "ouc", "version"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 1 2000 3600 1600 3600 2000"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 4 500 500 500 500 500"]),
         (KSUD, &["kpm", "control", "ouc", "lease 8000 7 1800 3300 1400 3300 1800"]),
@@ -138,6 +139,8 @@ fn allowlist_checks_command_argv() {
         (KSUD, &["kpm", "control", "ouc", "qc3b off "]),
         (KSUD, &["kpm", "control", "ouc", "qc3b-info 1"]),
         (KSUD, &["kpm", "control", "ouc", "qc3b_info"]),
+        (KSUD, &["kpm", "control", "ouc", "version 1"]),
+        (KSUD, &["kpm", "control", "ouc", "VERSION"]),
         (KSUD, &["kpm", "control", "other", "qc3b off"]),
         (KSUD, &["kpm", "control", "other", "qc3b 8000 9000 2300 20000"]),
     ];

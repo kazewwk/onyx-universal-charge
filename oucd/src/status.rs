@@ -20,6 +20,10 @@ pub const CSV_HEADER: &str = "ts,soc,ibat_ma,vbat_mv,power_mw,target_ma,stock_ma
 pub const HISTORY_ROWS: usize = 1800;
 pub const EVENT_ROWS: usize = 500;
 const EVENTS: &str = "/data/adb/ouc/events.log";
+// Unplugged, the daemon publishes every 5 s; older than this it is stopped.
+const STALE_S: u64 = 15;
+// The event file is rewritten at most this often (and once at exit).
+const FLUSH_S: f64 = 10.0;
 
 #[derive(Serialize)]
 pub struct Daemon {
@@ -82,12 +86,18 @@ pub struct Guard {
 #[derive(Serialize)]
 pub struct Kpm {
     pub loaded: bool,
-    pub sig_ok: bool,
-    pub hooked: bool,
+    // null when no status word was read on the last poll (or no KPM is loaded).
+    pub sig_ok: Option<bool>,
+    pub hooked: Option<bool>,
     pub enabled: bool,
     pub lease: bool,
     pub values: Option<Values>,
     pub reason: String,
+    // The KPM `version` reply (200 for 0.2.0); null without the command or a
+    // loaded KPM. Outdated: loaded and the version missing or below 200, so
+    // leases keep the v0.3 caps and no qc3b command goes out.
+    pub version: Option<u32>,
+    pub outdated: bool,
     // `ctl status` prints keys sorted, so this object comes before "reason"
     // there: a text scan for the Buck reason has to skip it.
     pub qc3b: Qc3bStatus,
@@ -153,8 +163,8 @@ fn empty_status(sys: &impl Sys) -> Value {
             active: false, reason: "温控守护进程未运行" },
         guard: Guard { tripped: false, sensor: None }, overrides: &overrides,
         kpm: Kpm {
-            loaded: false, sig_ok: false, hooked: false, enabled: cfg.boost.enabled, lease: false, values: None,
-            reason: "温控守护进程未运行".into(),
+            loaded: false, sig_ok: None, hooked: None, enabled: cfg.boost.enabled, lease: false, values: None,
+            reason: "温控守护进程未运行".into(), version: None, outdated: false,
             qc3b: Qc3bStatus { reason: "温控守护进程未运行".into(), ..Qc3bStatus::default() },
         },
         events_seq: 0,
@@ -180,7 +190,7 @@ pub fn latest(sys: &impl Sys) -> (Option<&'static str>, Value) {
                     && args.next() == Some("run")
             })
     });
-    if !alive || now.checked_sub(ts).map_or(true, |age| age > 5) {
+    if !alive || now.checked_sub(ts).map_or(true, |age| age > STALE_S) {
         value["daemon"]["state"] = json!("stopped");
     }
     (Some(directory), value)
@@ -288,11 +298,15 @@ pub fn events(sys: &impl Sys, n: usize) -> Vec<Event> {
 pub struct EventLog {
     pending: Vec<Event>,
     pub seq: u64,
+    // seq as of the last write: what a reader of the file sees.
+    written: u64,
+    next_flush: f64,
 }
 
 impl EventLog {
     pub fn load(sys: &impl Sys) -> Self {
-        Self { pending: Vec::new(), seq: events(sys, EVENT_ROWS).len() as u64 }
+        let seq = events(sys, EVENT_ROWS).len() as u64;
+        Self { pending: Vec::new(), seq, written: seq, next_flush: 0.0 }
     }
 
     pub fn add(&mut self, sys: &impl Sys, level: Level, code: &str, msg: impl Into<String>) {
@@ -316,7 +330,23 @@ impl EventLog {
         }
         atomic(sys, EVENTS, &jsonl, true)?;
         self.pending.clear();
+        self.written = self.seq;
         Ok(())
+    }
+
+    // The daemon batches writes: at most one every FLUSH_S, then flush() at exit.
+    pub fn flush_batched(&mut self, sys: &impl Sys, now: f64) -> io::Result<()> {
+        if now < self.next_flush {
+            return Ok(());
+        }
+        self.next_flush = now + FLUSH_S;
+        self.flush(sys)
+    }
+
+    // Published as events_seq, so a reader that sees it change finds the
+    // events already in the file.
+    pub fn written(&self) -> u64 {
+        self.written
     }
 }
 
@@ -354,8 +384,11 @@ mod tests {
         keys(&s["bypass"], &["supported", "enabled", "active", "reason"]);
         keys(&s["guard"], &["tripped", "sensor"]);
         keys(&s["overrides"], &["state", "files", "key", "checked_ts"]);
-        keys(&s["kpm"], &["loaded", "sig_ok", "hooked", "enabled", "lease", "values", "reason", "qc3b"]);
-        assert!(s["kpm"]["values"].is_null());
+        keys(&s["kpm"], &["loaded", "sig_ok", "hooked", "enabled", "lease", "values", "reason", "version", "outdated", "qc3b"]);
+        for key in ["values", "sig_ok", "hooked", "version"] {
+            assert!(s["kpm"][key].is_null(), "{key}");
+        }
+        assert_eq!(s["kpm"]["outdated"], false);
         assert_eq!((&s["kpm"]["lease"], &s["kpm"]["enabled"]), (&json!(false), &json!(false)));
         assert_eq!(s["kpm"]["qc3b"], json!({
             "lease": false, "active": false, "delta_mv": null, "vbus_mv": null, "ibus_ma": null,
@@ -366,7 +399,8 @@ mod tests {
     #[test]
     fn kpm_lease_values_have_the_five_named_currents() {
         let kpm = Kpm {
-            loaded: true, sig_ok: true, hooked: true, enabled: true, lease: true, reason: String::new(),
+            loaded: true, sig_ok: Some(true), hooked: Some(true), enabled: true, lease: true, reason: String::new(),
+            version: Some(200), outdated: false,
             values: Some(Values { pd_in: 3000, pd_chg: 4000, qc2_in: 1800, qc2_chg: 4000, qc3_in: 2000 }),
             qc3b: Qc3bStatus::default(),
         };
@@ -378,8 +412,8 @@ mod tests {
     #[test]
     fn kpm_qc3b_shape_and_its_place_in_ctl_status() {
         let kpm = Kpm {
-            loaded: true, sig_ok: true, hooked: true, enabled: true, lease: false, values: None,
-            reason: "QC3 B 类走电荷泵，由 QC3 B 类升压处理".into(),
+            loaded: true, sig_ok: None, hooked: None, enabled: true, lease: false, values: None,
+            reason: "QC3 B 类走电荷泵，由 QC3 B 类升压处理".into(), version: None, outdated: true,
             qc3b: Qc3bStatus {
                 lease: true, active: true, delta_mv: Some(600), vbus_mv: Some(8500), ibus_ma: Some(2300),
                 reason: "升压中".into(),
@@ -392,7 +426,8 @@ mod tests {
         // "lease" after "kpm" is still the Buck lease, but the first "reason"
         // is the QC3 B one.
         let printed = json!({"kpm": kpm}).to_string();
-        assert!(printed.starts_with(r#"{"kpm":{"enabled":true,"hooked":true,"lease":false,"loaded":true,"qc3b":{"#), "{printed}");
+        assert!(printed.starts_with(r#"{"kpm":{"enabled":true,"hooked":null,"lease":false,"loaded":true,"outdated":true,"qc3b":{"#), "{printed}");
+        assert!(printed.ends_with(r#""sig_ok":null,"values":null,"version":null}}"#), "{printed}");
     }
 
     #[test]
@@ -406,14 +441,34 @@ mod tests {
     }
 
     #[test]
-    fn live_status_becomes_stopped_after_five_seconds() {
+    fn live_status_becomes_stopped_after_fifteen_seconds() {
         let sys = FakeSys::default();
         sys.put("/dev/ouc/status.json", br#"{"ts":100,"daemon":{"state":"running","pid":42}}"#);
         sys.put("/proc/42/stat", "42 (oucd) S");
         sys.put("/proc/42/cmdline", "/data/adb/modules/ouc/bin/oucd\0run\0");
-        sys.time.set(105);
+        sys.time.set(115);
         assert_eq!(latest(&sys).1["daemon"]["state"], "running");
-        sys.time.set(106);
+        sys.time.set(116);
         assert_eq!(latest(&sys).1["daemon"]["state"], "stopped");
+    }
+
+    #[test]
+    fn event_writes_are_batched_and_the_published_seq_follows_the_file() {
+        let sys = FakeSys::default();
+        let mut log = EventLog::load(&sys);
+        log.add(&sys, Level::Info, "a", "一");
+        log.flush_batched(&sys, 0.0).unwrap();
+        assert_eq!((events(&sys, 10).len(), log.seq, log.written()), (1, 1, 1));
+        log.add(&sys, Level::Info, "b", "二");
+        log.flush_batched(&sys, 9.0).unwrap();
+        assert_eq!((events(&sys, 10).len(), log.seq, log.written()), (1, 2, 1));
+        log.flush_batched(&sys, 10.0).unwrap();
+        assert_eq!((events(&sys, 10).len(), log.written()), (2, 2));
+        // At exit the rest goes out at once.
+        log.add(&sys, Level::Info, "c", "三");
+        log.flush_batched(&sys, 11.0).unwrap();
+        log.flush(&sys).unwrap();
+        assert_eq!((events(&sys, 10).len(), log.written()), (3, 3));
+        assert_eq!(EventLog::load(&sys).written(), 3);
     }
 }

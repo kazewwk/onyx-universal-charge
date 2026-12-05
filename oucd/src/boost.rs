@@ -31,6 +31,19 @@ const COLD_C: f64 = 15.0;
 const COLD_CLEAR_C: f64 = 17.0;
 const WARM_DELAY_S: f64 = 30.0;
 const XIAOMI: &str = "检测到小米充电器：原厂策略，OUC 不介入";
+// Adapter-trip memory. Going offline while boosted (a lease in force, or
+// within 10 s of the last lease start or QC3 B step) leaves a pending trip.
+// An adapter that trips (OCP hiccup, restart) comes back by itself, so the
+// trip counts only if the charger is online again, as any type, within 6 s
+// of the last online sample; an ordinary unplug lets it lapse. A trip blocks
+// boost for the pending protocol for 10 minutes; a second within 30 minutes
+// blocks it until reboot. Unlike the rest, this survives unplugging.
+const TRIP_WINDOW_S: f64 = 10.0;
+const TRIP_RETURN_S: f64 = 6.0;
+const TRIP_BLOCK_S: f64 = 600.0;
+const TRIP_REPEAT_S: f64 = 1800.0;
+const TRIP_BLOCKED: &str = "上次提升时充电器断开，10 分钟内不再提升";
+const TRIP_BOOT: &str = "充电器 30 分钟内两次在提升时断开，本次开机不再提升";
 
 pub const PD: u32 = 1;
 pub const QC2: u32 = 2;
@@ -115,14 +128,35 @@ pub struct Input {
     pub batt_c: Option<f64>,
     pub state: State,
     // A Buck or QC3 B lease was in force during this sample (counts VBUS
-    // collapses).
+    // collapses and adapter trips).
     pub leased: bool,
+    // When a lease last started or the QC3 B assist last stepped VBUS.
+    pub boosted_at: Option<f64>,
 }
 
-// Per plug-in state; unplugging resets all of it.
+#[derive(Clone, Copy, Debug)]
+struct Trip {
+    proto: Proto,
+    at: f64,
+    until: f64,
+}
+
+// Offline while boosted: a trip if the charger is back within 6 s of
+// `offline_at`, the last online sample.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    proto: Proto,
+    offline_at: f64,
+}
+
+// Per plug-in state, which unplugging resets, and the trip memory, which
+// it does not.
 #[derive(Default)]
 pub struct Boost {
     proto: Option<Proto>,
+    plugged_at: f64,
+    // The last online sample.
+    online_at: f64,
     since: f64,
     xiaomi: bool,
     collapses: Vec<f64>,
@@ -130,6 +164,9 @@ pub struct Boost {
     cooldown: Option<i64>,
     cold: bool,
     warm_since: Option<f64>,
+    pending: Option<Pending>,
+    trips: Vec<Trip>,
+    trip_event: Option<String>,
 }
 
 fn remaining(seconds: f64) -> u32 {
@@ -169,8 +206,28 @@ impl Boost {
     fn track(&mut self, input: &Input, now: f64) {
         let charger = &input.charger;
         if !charger.online {
-            *self = Self::default();
+            if let Some(proto) = self.proto {
+                let recent = input.boosted_at.is_some_and(|at| at >= self.plugged_at && now - at <= TRIP_WINDOW_S);
+                if input.leased || recent {
+                    self.pending = Some(Pending { proto, offline_at: self.online_at });
+                }
+            }
+            let pending = self.pending.filter(|pending| now - pending.offline_at <= TRIP_RETURN_S);
+            let trips = std::mem::take(&mut self.trips);
+            let trip_event = self.trip_event.take();
+            *self = Self { pending, trips, trip_event, ..Self::default() };
             return;
+        }
+        // Back within 6 s, whatever type detection reports first: the trip
+        // belongs to the protocol that was boosted.
+        if let Some(pending) = self.pending.take() {
+            if now - pending.offline_at <= TRIP_RETURN_S {
+                self.trip(pending.proto, now);
+            }
+        }
+        self.online_at = now;
+        if self.proto.is_none() {
+            self.plugged_at = now;
         }
         if self.proto != Some(charger.proto) {
             self.proto = Some(charger.proto);
@@ -204,8 +261,27 @@ impl Boost {
         }
     }
 
-    // Both decisions: the switches, a charger to act on, the cooldown.
-    fn plugged(&self, input: &Input, cfg: &Config) -> Result<(), String> {
+    fn trip(&mut self, proto: Proto, now: f64) {
+        let repeat = self.trips.iter().any(|trip| trip.proto == proto && now - trip.at <= TRIP_REPEAT_S);
+        let (until, text) = if repeat { (f64::INFINITY, TRIP_BOOT) } else { (now + TRIP_BLOCK_S, TRIP_BLOCKED) };
+        self.trips.retain(|trip| trip.proto != proto);
+        self.trips.push(Trip { proto, at: now, until });
+        self.trip_event = Some(format!("{}：{text}", proto.label()));
+    }
+
+    // The event for a trip just recorded, once.
+    pub fn take_trip_event(&mut self) -> Option<String> {
+        self.trip_event.take()
+    }
+
+    fn blocked(&self, proto: Proto, now: f64) -> Option<&'static str> {
+        self.trips.iter().find(|trip| trip.proto == proto && now < trip.until)
+            .map(|trip| if trip.until.is_infinite() { TRIP_BOOT } else { TRIP_BLOCKED })
+    }
+
+    // Both decisions: the switches, a charger to act on, the trip memory, the
+    // cooldown.
+    fn plugged(&self, input: &Input, cfg: &Config, now: f64) -> Result<(), String> {
         if input.disabled {
             return Err("模块已停用".into());
         }
@@ -217,6 +293,9 @@ impl Boost {
         }
         if !input.charger.online {
             return Err("未连接有线充电器".into());
+        }
+        if let Some(reason) = self.blocked(input.charger.proto, now) {
+            return Err(reason.into());
         }
         if let Some(mv) = self.cooldown {
             return Err(format!("60 秒内 VBUS 低于 {:.1} V 达 4 次，本次插入不再提升", mv as f64 / 1000.0));
@@ -251,7 +330,7 @@ impl Boost {
     }
 
     fn eligible(&self, input: &Input, cfg: &Config, now: f64) -> Result<Lease, String> {
-        self.plugged(input, cfg)?;
+        self.plugged(input, cfg, now)?;
         let charger = &input.charger;
         if matches!(charger.proto, Proto::Pps | Proto::Mipps) {
             return Err("PPS / 小米快充：原厂策略，OUC 不介入".into());
@@ -275,7 +354,7 @@ impl Boost {
 
     // QC3 class B on the charge pump (docs/13 §3).
     fn assist(&self, input: &Input, cfg: &Config, now: f64) -> Result<Qc3b, String> {
-        self.plugged(input, cfg)?;
+        self.plugged(input, cfg, now)?;
         let charger = &input.charger;
         if charger.proto != Proto::Qc3b {
             return Err("当前充电器不是 QC3 B 类".into());
@@ -309,7 +388,7 @@ mod tests {
                 boost: Boost::default(),
                 input: Input {
                     disabled: false, charger: Charger::default(), batt_c: Some(30.0),
-                    state: State::Regulating, leased: false,
+                    state: State::Regulating, leased: false, boosted_at: None,
                 },
                 cfg: Config::default().set(&["boost.enabled=1"]).unwrap(),
             };
@@ -635,6 +714,7 @@ mod tests {
         p.input.charger.vbus_mv = Some(8800);
         p.expect_assist(1150.0, None, "不再提升");
         // Unplugging clears it.
+        p.input.leased = false; // no lease since the cooldown
         p.plug(Proto::None);
         p.at(1152.0);
         p.plug(Proto::Qc3b);
@@ -665,5 +745,143 @@ mod tests {
         }
         let plan = p.expect(1038.0, 0, "60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升");
         assert!(matches!(&plan.qc3b, Assist::Off(text) if text.contains("低于 7.6 V")), "{plan:?}");
+    }
+
+    #[test]
+    fn an_ordinary_unplug_while_boosted_is_no_trip() {
+        let mut p = Plug::new(Proto::Qc2);
+        p.at(1000.0);
+        // Twice in a row: the old rule had blocked QC2 for the boot by now.
+        for start in [1020.0, 1100.0] {
+            p.expect(start, QC2, "");
+            p.input.leased = true;
+            p.input.boosted_at = Some(start);
+            p.expect(start + 2.0, QC2, ""); // the last online sample
+            p.plug(Proto::None);
+            p.expect(start + 3.0, 0, "未连接");
+            p.input.leased = false;
+            p.expect(start + 8.0, 0, "未连接"); // offline for 6 s: still pending
+            assert!(p.boost.pending.is_some(), "t={start}");
+            p.plug(Proto::Qc2);
+            p.expect(start + 9.0, 0, "等待充电器类型稳定"); // back after 7 s
+            assert_eq!(p.boost.take_trip_event(), None, "t={start}");
+            assert!(p.boost.pending.is_none(), "t={start}");
+            p.expect(start + 29.0, QC2, "");
+        }
+    }
+
+    #[test]
+    fn a_charger_back_within_six_seconds_blocks_the_protocol_ten_minutes_then_for_the_boot() {
+        let mut p = Plug::new(Proto::Qc2);
+        p.at(1000.0);
+        p.expect(1020.0, QC2, "");
+        p.input.leased = true;
+        p.input.boosted_at = Some(1020.0);
+        p.expect(1022.0, QC2, ""); // the last online sample
+        p.plug(Proto::None);
+        p.expect(1023.0, 0, "未连接");
+        assert_eq!(p.boost.take_trip_event(), None); // pending, not a trip yet
+        p.input.leased = false;
+        p.plug(Proto::Qc2); // back 2 s after the last online sample
+        p.expect(1024.0, 0, "上次提升时充电器断开，10 分钟内不再提升");
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC2：上次提升时充电器断开，10 分钟内不再提升"));
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.expect(1050.0, 0, "上次提升时充电器断开，10 分钟内不再提升");
+        // A plug-in without boost does not count, however quick the replug;
+        // other protocols are not blocked.
+        p.plug(Proto::None);
+        p.at(1051.0);
+        p.plug(Proto::Pd);
+        p.at(1052.0);
+        p.expect(1082.0, PD, "");
+        p.plug(Proto::None);
+        p.at(1083.0);
+        p.plug(Proto::Qc2);
+        p.at(1084.0);
+        assert_eq!(p.boost.take_trip_event(), None);
+        // Ten minutes on the monotonic clock.
+        p.expect(1623.0, 0, "上次提升时充电器断开");
+        p.expect(1624.0, QC2, "");
+        // A second trip within 30 minutes, here through the 10 s window after
+        // the lease started: blocked for this boot.
+        p.input.boosted_at = Some(1624.0);
+        p.expect(1626.0, QC2, "");
+        p.plug(Proto::None);
+        p.at(1627.0);
+        p.plug(Proto::Qc2);
+        p.expect(1628.0, 0, "充电器 30 分钟内两次在提升时断开，本次开机不再提升");
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC2：充电器 30 分钟内两次在提升时断开，本次开机不再提升"));
+        p.expect(100_000.0, 0, "充电器 30 分钟内两次在提升时断开，本次开机不再提升");
+    }
+
+    #[test]
+    fn a_trip_belongs_to_the_protocol_that_was_boosted() {
+        let mut p = Plug::new(Proto::Qc2);
+        p.at(1000.0);
+        p.expect(1020.0, QC2, "");
+        p.input.leased = true;
+        p.expect(1021.0, QC2, ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(1022.0);
+        p.input.leased = false;
+        // Detection reports an unknown type first.
+        p.plug(Proto::Unknown);
+        p.expect(1023.0, 0, "原厂策略");
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC2：上次提升时充电器断开，10 分钟内不再提升"));
+        p.plug(Proto::Qc2);
+        p.expect(1025.0, 0, "上次提升时充电器断开，10 分钟内不再提升");
+        p.expect(1622.0, 0, "上次提升时充电器断开");
+        p.expect(1623.0, QC2, "");
+        assert_eq!(p.boost.take_trip_event(), None);
+    }
+
+    #[test]
+    fn a_pending_trip_needs_a_lease_or_a_recent_step_and_lapses_after_six_seconds() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        // 11 s after the last step, no lease: nothing pending.
+        p.input.boosted_at = Some(1020.0);
+        p.expect_assist(1030.0, Some(ASSIST), "");
+        p.plug(Proto::None);
+        p.at(1031.0);
+        assert!(p.boost.pending.is_none());
+        p.plug(Proto::Qc3b);
+        p.at(1032.0);
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.expect_assist(1052.0, Some(ASSIST), "");
+        // A step 3 s before going offline: pending, dropped once the charger
+        // has been away for more than 6 s.
+        p.input.boosted_at = Some(1050.0);
+        p.plug(Proto::None);
+        p.at(1053.0);
+        p.at(1058.0);
+        assert!(p.boost.pending.is_some());
+        p.at(1059.0);
+        assert!(p.boost.pending.is_none());
+        p.plug(Proto::Qc3b);
+        p.at(1060.0);
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.expect_assist(1080.0, Some(ASSIST), "");
+        // A step within 10 s and back within 6 s: a trip, which blocks the
+        // Buck lease too.
+        p.input.boosted_at = Some(1081.0);
+        p.expect_assist(1082.0, Some(ASSIST), ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(1084.0);
+        p.plug(Proto::Qc3b);
+        let plan = p.expect_assist(1086.0, None, "上次提升时充电器断开，10 分钟内不再提升");
+        assert!(matches!(&plan.lease, Decision::Off(text) if text.contains("10 分钟内不再提升")), "{plan:?}");
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC3 B 类：上次提升时充电器断开，10 分钟内不再提升"));
+        p.expect_assist(1685.0, None, "10 分钟内不再提升");
+        p.expect_assist(1686.0, Some(ASSIST), "");
+        // More than 30 minutes after the last trip: a fresh 10-minute block.
+        p.input.leased = true;
+        p.expect_assist(2900.0, Some(ASSIST), "");
+        p.plug(Proto::None);
+        p.at(2901.0);
+        p.plug(Proto::Qc3b);
+        p.at(2903.0);
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC3 B 类：上次提升时充电器断开，10 分钟内不再提升"));
     }
 }

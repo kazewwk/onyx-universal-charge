@@ -8,7 +8,7 @@ use std::io;
 
 use serde_json::{json, Value};
 
-use crate::boost::{Assist, Decision, Lease, Plan, Qc3b, QC3B_PMAX_MW};
+use crate::boost::{Assist, Decision, Lease, Plan, Qc3b, Values, QC3B_PMAX_MW};
 use crate::status::{Kpm, Qc3bStatus};
 use crate::sys::{invalid, Sys, KPM_FILE, KSUD};
 
@@ -19,11 +19,19 @@ const LIST_S: f64 = 30.0;
 const LOAD_RETRY_S: f64 = 60.0;
 const STATUS_S: f64 = 5.0;
 const STATUS_IDLE_S: f64 = 30.0;
-// A qc3b command that failed other than with -EINVAL is retried after this.
-const QC3B_RETRY_S: f64 = 60.0;
-// ksud prints -EINVAL as this; the v0.1 patch answers it to every qc3b command.
+// A qc3b command that failed other than for missing support (a ksud timeout,
+// say) is retried after these delays, the last one repeating.
+const QC3B_BACKOFF_S: [f64; 4] = [4.0, 8.0, 16.0, 30.0];
+// ksud prints -EINVAL and -ENOENT as these: no such command (the v0.1
+// patch) or no hook behind it.
 const EINVAL: &str = "-22";
+const ENOENT: &str = "-2";
 const UNSUPPORTED: &str = "补丁不支持 QC3 B 升压";
+const KSUD_FAILED: &str = "ksud 调用失败";
+// `version` answers 200 for KPM 0.2.0; older builds have no such command.
+const KPM_V2: u32 = 200;
+// What an older KPM accepts (its caps; the v0.3 config limits).
+const OLD_CAPS: Values = Values { pd_in: 2000, pd_chg: 3600, qc2_in: 1600, qc2_chg: 3600, qc3_in: 2000 };
 const ST_SIG_OK: u32 = 1 << 0;
 const ST_HOOKED: u32 = 1 << 1;
 const ST_LEASE: u32 = 1 << 2;
@@ -55,6 +63,11 @@ fn send(sys: &impl Sys, command: &str) -> io::Result<()> {
     }
 }
 
+// The KPM has no such command, or no hook behind it.
+fn unsupported(reply: &str) -> bool {
+    matches!(reply, EINVAL | ENOENT)
+}
+
 pub fn lease_command(lease: &Lease) -> String {
     let v = lease.values;
     format!("lease {LEASE_MS} {} {} {} {} {} {}", lease.mask, v.pd_in, v.pd_chg, v.qc2_in, v.qc2_chg, v.qc3_in)
@@ -62,6 +75,17 @@ pub fn lease_command(lease: &Lease) -> String {
 
 pub fn qc3b_command(qc3b: &Qc3b) -> String {
     format!("qc3b {LEASE_MS} {} {} {QC3B_PMAX_MW}", qc3b.vmax_mv, qc3b.ibus_ma)
+}
+
+fn capped(lease: Lease) -> Lease {
+    let (v, cap) = (lease.values, OLD_CAPS);
+    Lease {
+        values: Values {
+            pd_in: v.pd_in.min(cap.pd_in), pd_chg: v.pd_chg.min(cap.pd_chg), qc2_in: v.qc2_in.min(cap.qc2_in),
+            qc2_chg: v.qc2_chg.min(cap.qc2_chg), qc3_in: v.qc3_in.min(cap.qc3_in),
+        },
+        ..lease
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,31 +162,56 @@ pub fn reason_text(code: u32) -> String {
         10 => "电池电压或电流到上限，降压",
         11 => "已到上限，保持",
         12 => "退回基准电压",
+        13 => "VBUS 与记录不符",
         other => return format!("未知原因（{other}）"),
     }
     .into()
 }
 
-// Ok(None): the KPM rejects the command (-EINVAL), as the v0.1 patch does.
+// Ok(None): no QC3 B support (-EINVAL / -ENOENT), as in the v0.1 patch.
 pub fn qc3b_info(sys: &impl Sys) -> io::Result<Option<Info>> {
     let text = control(sys, "qc3b-info")?;
-    if text == EINVAL {
+    if unsupported(&text) {
         return Ok(None);
     }
     text.parse::<u32>().map(|word| Some(Info(word)))
         .map_err(|_| invalid(format!("KPM qc3b-info 无法解析：{text}")))
 }
 
-// For exit and restore. Without a loaded KPM, or without KPM support in
-// ksud, there is no lease to drop.
-pub fn off(sys: &impl Sys) -> io::Result<()> {
-    if loaded(sys).unwrap_or(false) { send(sys, "off") } else { Ok(()) }
+// Ok(None): no `version` command, as before KPM 0.2.0.
+pub fn version(sys: &impl Sys) -> io::Result<Option<u32>> {
+    let text = control(sys, "version")?;
+    if unsupported(&text) {
+        return Ok(None);
+    }
+    text.parse::<u32>().map(Some).map_err(|_| invalid(format!("KPM 版本无法解析：{text}")))
+}
+
+// For exit and restore. `known`: what the caller last saw, used when the list
+// fails. A KPM known to be loaded must take `off`; when it is unknown, `off`
+// goes out anyway and may fail (no KPM, no KPM support in ksud).
+pub fn off(sys: &impl Sys, known: Option<bool>) -> io::Result<()> {
+    match loaded(sys).ok().or(known) {
+        Some(false) => Ok(()),
+        Some(true) => send(sys, "off"),
+        None => {
+            let _ = send(sys, "off");
+            Ok(())
+        }
+    }
 }
 
 pub fn describe(sys: &impl Sys) -> Value {
     let error = |err: io::Error| json!({"error": err.to_string()});
     json!({
-        "list": ksud(sys, &["list"]).map_or_else(error, |names| json!(names.trim())),
+        // Only this module's line: the list names every loaded KPM.
+        "list": ksud(sys, &["list"]).map_or_else(error, |names| {
+            json!(names.lines().map(str::trim).find(|name| *name == "ouc"))
+        }),
+        "version": version(sys).map_or_else(error, |version| match version {
+            Some(version) => json!(version),
+            None => json!({"error": "KPM 没有 version 命令（0.2.0 之前）"}),
+        }),
         "status": status(sys).map_or_else(error, |word| json!({
             "word": word.0, "sig_ok": word.sig_ok(), "hooked": word.hooked(),
             "lease": word.lease(), "applied": word.applied(),
@@ -181,12 +230,24 @@ pub fn describe(sys: &impl Sys) -> Value {
 #[derive(Default)]
 pub struct Client {
     wanted: bool,
+    // None: unknown, until a list succeeds, and again once a call suggests
+    // the KPM is gone. A failed list keeps what was known.
     loaded: Option<bool>,
+    listed: bool,
+    // A status poll failed: list again (on the poll cadence) to see whether
+    // the KPM is still there, keeping the last known state meanwhile.
+    relist: bool,
+    list_failed: bool,
     next_list: f64,
     next_load: f64,
     load_failed: bool,
+    // From the last status poll; None when it failed.
     word: Option<Word>,
     next_status: f64,
+    // The `version` reply, asked once per KPM listed or loaded: Some(None)
+    // without the command, None until a query got an answer.
+    version: Option<Option<u32>>,
+    next_version: f64,
     // Accepted lease and when it was sent.
     lease: Option<(Lease, f64)>,
     retry_at: f64,
@@ -195,11 +256,13 @@ pub struct Client {
     // The same for the QC3 class B assist lease.
     qc3b: Option<(Qc3b, f64)>,
     qc3b_retry_at: f64,
-    qc3b_refused: bool,
-    // The loaded KPM answered -EINVAL (v0.1 patch): no qc3b command or query
+    qc3b_failures: usize,
+    // The loaded KPM answered -EINVAL / -ENOENT: no qc3b command or query
     // goes out again until a KPM is listed or loaded anew.
     qc3b_unsupported: bool,
     info: Option<Info>,
+    // When a lease last started or the assist last stepped VBUS.
+    boosted_at: Option<f64>,
 }
 
 impl Client {
@@ -208,29 +271,60 @@ impl Client {
         if wanted && !self.wanted {
             self.next_list = now;
             self.next_load = now;
+            self.next_status = now;
         }
         self.wanted = wanted;
-        if self.loaded != Some(true) && now >= self.next_list && (wanted || self.loaded.is_none()) {
-            self.loaded = Some(loaded(sys).unwrap_or(false));
+        // Once at startup, to clear a lease a previous instance left; then
+        // only while boost is wanted, or to check after a failed poll.
+        // Every load attempt follows a list in the same tick.
+        let list = self.loaded != Some(true) && (wanted || !self.listed);
+        let load_due = wanted && self.loaded == Some(false) && now >= self.next_load;
+        if (list || self.relist) && (now >= self.next_list || load_due) {
+            self.listed = true;
             self.next_list = now + LIST_S;
-            self.next_status = now;
-            self.forget();
+            match loaded(sys) {
+                Ok(found) => {
+                    self.list_failed = false;
+                    self.load_failed &= !found;
+                    self.loaded = Some(found);
+                    // After a failed poll the next one keeps its cadence.
+                    if !self.relist {
+                        self.next_status = now;
+                    }
+                    self.relist = false;
+                    self.forget();
+                }
+                Err(_) => self.list_failed = true,
+            }
         }
         if wanted && self.loaded == Some(false) && now >= self.next_load {
             self.next_load = now + LOAD_RETRY_S;
             self.refused = false;
             self.load_failed = load(sys).is_err();
-            if !self.load_failed {
+            if self.load_failed {
+                // A timed-out load may still have loaded the KPM: list on
+                // the next tick, and load again only once a list succeeds
+                // without `ouc`.
+                self.loaded = None;
+                self.next_list = now;
+            } else {
                 self.loaded = Some(true);
                 self.forget();
             }
         }
+        if self.loaded == Some(true) && self.version.is_none() && now >= self.next_version {
+            self.next_version = now + STATUS_S;
+            self.version = version(sys).ok();
+        }
+        let outdated = self.outdated();
         match &plan.lease {
-            Decision::Lease(lease) if self.loaded == Some(true) => self.renew(sys, *lease, now),
+            Decision::Lease(lease) if self.loaded == Some(true) => {
+                self.renew(sys, if outdated { capped(*lease) } else { *lease }, now);
+            }
             _ => self.release(sys, now),
         }
         match &plan.qc3b {
-            Assist::On(qc3b) if self.loaded == Some(true) && !self.qc3b_unsupported => {
+            Assist::On(qc3b) if self.loaded == Some(true) && !self.qc3b_unsupported && !outdated => {
                 self.renew_qc3b(sys, *qc3b, now);
             }
             _ => self.release_qc3b(sys, now),
@@ -244,9 +338,16 @@ impl Client {
     fn forget(&mut self) {
         self.word = None;
         self.info = None;
+        self.version = None;
+        self.next_version = 0.0;
         self.qc3b_unsupported = false;
-        self.qc3b_refused = false;
+        self.qc3b_failures = 0;
         self.qc3b_retry_at = 0.0;
+    }
+
+    // Loaded, and its version is missing, older than 0.2.0 or not known yet.
+    fn outdated(&self) -> bool {
+        self.loaded == Some(true) && !self.version.flatten().is_some_and(|version| version >= KPM_V2)
     }
 
     fn renew(&mut self, sys: &impl Sys, lease: Lease, now: f64) {
@@ -260,6 +361,7 @@ impl Client {
         if send(sys, &lease_command(&lease)).is_ok() {
             if self.lease.is_none() {
                 self.next_status = now;
+                self.boosted_at = Some(now);
             }
             self.lease = Some((lease, now));
             self.refused = false;
@@ -303,20 +405,24 @@ impl Client {
         if reply.as_ref().is_ok_and(|text| matches!(text.as_str(), "" | "0")) {
             if self.qc3b.is_none() {
                 self.next_status = now;
+                self.boosted_at = Some(now);
             }
             self.qc3b = Some((qc3b, now));
-            self.qc3b_refused = false;
+            self.qc3b_failures = 0;
             return;
         }
-        // An older patch (-EINVAL) stays unsupported until a KPM is listed or
-        // loaded anew; anything else is retried after a minute. The Buck lease
-        // carries on either way.
+        // Missing support holds until a KPM is listed or loaded anew; any
+        // other failure, a ksud timeout included, is retried with a growing
+        // delay. The Buck lease carries on either way.
         if self.qc3b.take().is_some() {
             let _ = send(sys, "qc3b off");
         }
-        self.qc3b_refused = true;
-        self.qc3b_unsupported = reply.is_ok_and(|text| text == EINVAL);
-        self.qc3b_retry_at = now + QC3B_RETRY_S;
+        if reply.as_deref().is_ok_and(unsupported) {
+            self.qc3b_unsupported = true;
+        } else {
+            self.qc3b_retry_at = now + QC3B_BACKOFF_S[self.qc3b_failures.min(QC3B_BACKOFF_S.len() - 1)];
+            self.qc3b_failures += 1;
+        }
     }
 
     // Sends "qc3b off" once when the assist lease ends; the KPM then steps
@@ -333,9 +439,15 @@ impl Client {
         match status(sys) {
             Ok(word) => {
                 self.word = Some(word);
-                if !self.qc3b_unsupported {
+                if !self.qc3b_unsupported && !self.outdated() {
                     match qc3b_info(sys) {
-                        Ok(Some(info)) => self.info = Some(info),
+                        Ok(Some(info)) => {
+                            // A new delta: the KPM stepped VBUS.
+                            if self.info.is_some_and(|old| old.delta_mv() != info.delta_mv()) {
+                                self.boosted_at = Some(now);
+                            }
+                            self.info = Some(info);
+                        }
                         Ok(None) => {
                             self.qc3b_unsupported = true;
                             self.info = None;
@@ -345,16 +457,23 @@ impl Client {
                 }
             }
             Err(_) => {
-                // Unloaded behind our back, or ksud failed: list again.
+                // Unloaded behind our back, or ksud failed: no status word
+                // this cycle (sig_ok / hooked null); list again.
                 self.word = None;
                 self.info = None;
-                self.loaded = None;
+                self.relist = true;
                 self.next_list = now;
             }
         }
         // Fast while a lease is held or the KPM is still stepping VBUS back.
+        // With boost off, polls stop once the KPM is idle; turning boost on
+        // polls again at once.
         let busy = self.lease.is_some() || self.qc3b.is_some() || self.word.is_some_and(Word::qc3b_active);
-        self.next_status = now + if busy { STATUS_S } else { STATUS_IDLE_S };
+        self.next_status = match (busy, self.wanted) {
+            (true, _) => now + STATUS_S,
+            (false, true) => now + STATUS_IDLE_S,
+            (false, false) => f64::INFINITY,
+        };
     }
 
     fn active(&self, now: f64) -> Option<Lease> {
@@ -370,33 +489,53 @@ impl Client {
         self.active(now).is_some() || self.assisting(now)
     }
 
+    // For the adapter-trip memory (boost::Input::boosted_at).
+    pub fn boosted_at(&self) -> Option<f64> {
+        self.boosted_at
+    }
+
+    // For the `off` at exit.
+    pub fn known_loaded(&self) -> Option<bool> {
+        self.loaded
+    }
+
     pub fn report(&self, plan: &Plan, enabled: bool, now: f64) -> Kpm {
         let lease = self.active(now);
         let loaded = self.loaded == Some(true);
         let word = self.word.filter(|_| loaded);
-        let absent = if self.load_failed { "KPM 加载失败，按原厂策略" } else { "KPM 未加载，按原厂策略" };
+        let outdated = self.outdated();
+        let absent = if self.load_failed {
+            "KPM 加载失败，按原厂策略"
+        } else if self.list_failed {
+            "ksud 调用失败，按原厂策略"
+        } else {
+            "KPM 未加载，按原厂策略"
+        };
         let missing = if self.refused { "KPM 未接受续租，按原厂策略" } else { absent };
-        let reason = match &plan.lease {
-            Decision::Off(reason) => reason.clone(),
-            Decision::Lease(_) if lease.is_none() => missing.into(),
-            Decision::Lease(_) if word.is_some_and(|w| !w.sig_ok()) => "KPM 签名校验未通过，提升不生效".into(),
-            Decision::Lease(_) if word.is_some_and(|w| !w.hooked()) => "KPM 未挂钩，提升不生效".into(),
-            Decision::Lease(lease) => lease.reason(),
+        let reason = match (&plan.lease, lease) {
+            (Decision::Off(reason), _) => reason.clone(),
+            (Decision::Lease(_), None) => missing.into(),
+            (Decision::Lease(_), Some(_)) if word.is_some_and(|w| !w.sig_ok()) => "KPM 签名校验未通过，提升不生效".into(),
+            (Decision::Lease(_), Some(_)) if word.is_some_and(|w| !w.hooked()) => "KPM 未挂钩，提升不生效".into(),
+            (Decision::Lease(_), Some(held)) if outdated => format!("{}（KPM 版本过旧，按旧上限）", held.reason()),
+            (Decision::Lease(_), Some(held)) => held.reason(),
         };
         Kpm {
-            loaded, sig_ok: word.is_some_and(Word::sig_ok), hooked: word.is_some_and(Word::hooked), enabled,
+            loaded, sig_ok: word.map(Word::sig_ok), hooked: word.map(Word::hooked), enabled,
             lease: lease.is_some(), values: lease.map(|lease| lease.values), reason,
-            qc3b: self.qc3b_report(&plan.qc3b, word, absent),
+            version: self.version.flatten().filter(|_| loaded), outdated,
+            qc3b: self.qc3b_report(&plan.qc3b, word, absent, outdated),
         }
     }
 
-    fn qc3b_report(&self, assist: &Assist, word: Option<Word>, absent: &str) -> Qc3bStatus {
+    fn qc3b_report(&self, assist: &Assist, word: Option<Word>, absent: &str, outdated: bool) -> Qc3bStatus {
         // Code 0: the KPM has decided nothing yet, so the numbers mean nothing.
         let info = self.info.filter(|info| word.is_some() && info.code() != 0);
         let reason = match assist {
             Assist::Off(reason) => reason.clone(),
             Assist::On(_) if self.loaded != Some(true) => absent.into(),
-            Assist::On(_) if self.qc3b_unsupported || self.qc3b_refused => UNSUPPORTED.into(),
+            Assist::On(_) if self.qc3b_unsupported || outdated => UNSUPPORTED.into(),
+            Assist::On(_) if self.qc3b_failures > 0 => KSUD_FAILED.into(),
             Assist::On(_) => info.map_or_else(|| "等待 KPM 数据".into(), |info| reason_text(info.code())),
         };
         Qc3bStatus {
@@ -410,16 +549,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boost::{Values, PD, QC3};
+    use crate::boost::{PD, QC3};
     use crate::sys::FakeSys;
 
     const FULL: Values = Values { pd_in: 3000, pd_chg: 4000, qc2_in: 1800, qc2_chg: 4000, qc3_in: 2000 };
     const LEASE: Lease = Lease { mask: PD, values: FULL };
     const LEASE_LINE: &str = "kpm control ouc lease 8000 1 3000 4000 1800 4000 2000";
+    const CAPPED_LINE: &str = "kpm control ouc lease 8000 1 2000 3600 1600 3600 2000";
     const ASSIST: Qc3b = Qc3b { vmax_mv: 9000, ibus_ma: 2300 };
     const QC3B_LINE: &str = "kpm control ouc qc3b 8000 9000 2300 20000";
     const STATUS: &str = "kpm control ouc status";
     const INFO: &str = "kpm control ouc qc3b-info";
+    const VERSION_LINE: &str = "kpm control ouc version";
+    const OFF: &str = "kpm control ouc off";
 
     fn calls(sys: &FakeSys) -> Vec<String> {
         let prefix = format!("{KSUD} ");
@@ -428,6 +570,11 @@ mod tests {
 
     fn reply(sys: &FakeSys, line: &str, output: Option<&str>) {
         sys.reply(&format!("{KSUD} {line}"), output);
+    }
+
+    // A KPM 0.2.0 build.
+    fn v2(sys: &FakeSys) {
+        reply(sys, VERSION_LINE, Some("200\n"));
     }
 
     fn off(reason: &str) -> Plan {
@@ -449,8 +596,10 @@ mod tests {
     #[test]
     fn commands_match_the_kpm_format_and_the_allowlist() {
         assert_eq!(format!("kpm control ouc {}", lease_command(&LEASE)), LEASE_LINE);
+        assert_eq!(format!("kpm control ouc {}", lease_command(&capped(LEASE))), CAPPED_LINE);
         let small = Lease { mask: QC3, values: Values { pd_in: 500, pd_chg: 500, qc2_in: 500, qc2_chg: 500, qc3_in: 1800 } };
         assert_eq!(lease_command(&small), "lease 8000 4 500 500 500 500 1800");
+        assert_eq!(capped(small), small);
         assert_eq!(format!("kpm control ouc {}", qc3b_command(&ASSIST)), QC3B_LINE);
         let low = Qc3b { vmax_mv: 8500, ibus_ma: 1000 };
         assert_eq!(qc3b_command(&low), "qc3b 8000 8500 1000 20000");
@@ -461,7 +610,7 @@ mod tests {
         for command in [lease_command(&LEASE), lease_command(&all), lease_command(&small), qc3b_command(&low), qc3b_command(&high)] {
             assert!(control(&sys, &command).is_ok(), "{command}");
         }
-        for command in ["qc3b off", "qc3b-info"] {
+        for command in ["qc3b off", "qc3b-info", "version"] {
             assert!(control(&sys, command).is_ok(), "{command}");
         }
     }
@@ -496,35 +645,58 @@ mod tests {
         reply(&sys, INFO, Some(&u32::MAX.to_string()));
         let info = qc3b_info(&sys).unwrap().unwrap();
         assert_eq!((info.delta_mv(), info.vbus_mv(), info.ibus_ma(), info.code()), (5100, 12750, 6375, 63));
-        reply(&sys, INFO, Some("-22"));
-        assert_eq!(qc3b_info(&sys).unwrap(), None);
-        for bad in [Some("-2"), Some(""), Some("x"), Some("4294967296"), None] {
+        for missing in ["-22", "-2"] {
+            reply(&sys, INFO, Some(missing));
+            assert_eq!(qc3b_info(&sys).unwrap(), None, "{missing}");
+        }
+        for bad in [Some("-1"), Some(""), Some("x"), Some("4294967296"), None] {
             reply(&sys, INFO, bad);
             assert!(qc3b_info(&sys).is_err(), "{bad:?}");
         }
-        let texts: Vec<_> = (0..=13).map(reason_text).collect();
+        let texts: Vec<_> = (0..=14).map(reason_text).collect();
         assert_eq!(texts, [
             "暂无数据", "未租约", "非 B 类或非平台 QC", "签名不符，不调压", "电荷泵未在调节", "原厂本轮已调压",
             "调压间隔未到", "读数失败", "升压中", "电流或功率到上限，降压", "电池电压或电流到上限，降压",
-            "已到上限，保持", "退回基准电压", "未知原因（13）",
+            "已到上限，保持", "退回基准电压", "VBUS 与记录不符", "未知原因（14）",
         ]);
     }
 
     #[test]
-    fn off_only_when_the_kpm_is_listed() {
+    fn decodes_the_version_reply() {
         let sys = FakeSys::default();
-        off_and_check(&sys, &["kpm list"]);
-        reply(&sys, "kpm list", Some("other\nouc\n"));
-        off_and_check(&sys, &["kpm list", "kpm control ouc off"]);
-        reply(&sys, "kpm list", None); // ksud without KPM support
-        off_and_check(&sys, &["kpm list"]);
-        reply(&sys, "kpm list", Some("ouc"));
-        reply(&sys, "kpm control ouc off", Some("-108"));
-        assert!(super::off(&sys).is_err());
+        reply(&sys, VERSION_LINE, Some("200\n"));
+        assert_eq!(version(&sys).unwrap(), Some(200));
+        for missing in ["-22", "-2"] {
+            reply(&sys, VERSION_LINE, Some(missing));
+            assert_eq!(version(&sys).unwrap(), None, "{missing}");
+        }
+        for bad in [Some(""), Some("v2"), Some("-1"), None] {
+            reply(&sys, VERSION_LINE, bad);
+            assert!(version(&sys).is_err(), "{bad:?}");
+        }
     }
 
-    fn off_and_check(sys: &FakeSys, want: &[&str]) {
-        super::off(sys).unwrap();
+    #[test]
+    fn off_follows_the_list_or_else_the_last_known_state() {
+        let sys = FakeSys::default();
+        off_and_check(&sys, None, &["kpm list"]);
+        reply(&sys, "kpm list", Some("other\nouc\n"));
+        off_and_check(&sys, Some(false), &["kpm list", OFF]);
+        // ksud fails (or lacks KPM support): the last known state decides.
+        reply(&sys, "kpm list", None);
+        off_and_check(&sys, Some(false), &["kpm list"]);
+        off_and_check(&sys, Some(true), &["kpm list", OFF]);
+        off_and_check(&sys, None, &["kpm list", OFF]);
+        // Unknown: best effort, so a refused off is no error.
+        reply(&sys, OFF, Some("-108"));
+        off_and_check(&sys, None, &["kpm list", OFF]);
+        assert!(super::off(&sys, Some(true)).is_err());
+        reply(&sys, "kpm list", Some("ouc"));
+        assert!(super::off(&sys, Some(false)).is_err());
+    }
+
+    fn off_and_check(sys: &FakeSys, known: Option<bool>, want: &[&str]) {
+        super::off(sys, known).unwrap();
         assert_eq!(calls(sys), want);
     }
 
@@ -536,25 +708,63 @@ mod tests {
             kpm.tick(&sys, &off("协议提升未开启"), false, f64::from(now));
         }
         assert_eq!(calls(&sys), ["kpm list"]);
+        assert_eq!(kpm.known_loaded(), Some(false));
         let report = kpm.report(&off("协议提升未开启"), false, 100.0);
-        assert!(!report.loaded && !report.lease && report.values.is_none());
+        assert!(!report.loaded && !report.lease && report.values.is_none() && !report.outdated);
+        assert!(report.sig_ok.is_none() && report.hooked.is_none() && report.version.is_none());
         assert_eq!(report.reason, "协议提升未开启");
         assert_eq!(report.qc3b, Qc3bStatus { reason: "协议提升未开启".into(), ..Qc3bStatus::default() });
+    }
+
+    #[test]
+    fn a_failed_list_keeps_the_last_known_state() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", None);
+        let mut kpm = Client::default();
+        let lease = buck(LEASE);
+        kpm.tick(&sys, &off("协议提升未开启"), false, 0.0);
+        for now in 1..100 {
+            kpm.tick(&sys, &off("协议提升未开启"), false, f64::from(now));
+        }
+        assert_eq!(calls(&sys), ["kpm list"]);
+        assert_eq!(kpm.known_loaded(), None);
+        // Unknown is not "not loaded": no load attempt.
+        kpm.tick(&sys, &lease, true, 100.0);
+        assert_eq!(calls(&sys), ["kpm list"]);
+        assert_eq!(kpm.report(&lease, true, 100.0).reason, "ksud 调用失败，按原厂策略");
+        reply(&sys, "kpm list", Some(""));
+        reply(&sys, "kpm load /data/adb/modules/ouc/ouc.kpm", None);
+        kpm.tick(&sys, &lease, true, 130.0);
+        assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
+        // A failed load may have timed out after loading: unknown until the
+        // list on the next tick.
+        assert_eq!(kpm.known_loaded(), None);
+        kpm.tick(&sys, &lease, true, 131.0);
+        assert_eq!(calls(&sys), ["kpm list"]);
+        assert_eq!(kpm.known_loaded(), Some(false));
+        reply(&sys, "kpm list", None);
+        kpm.tick(&sys, &lease, true, 161.0);
+        assert_eq!(calls(&sys), ["kpm list"]);
+        assert_eq!(kpm.known_loaded(), Some(false));
     }
 
     #[test]
     fn loads_leases_renews_every_four_seconds_and_turns_off_once() {
         let sys = FakeSys::default();
         reply(&sys, STATUS, Some("7"));
+        v2(&sys);
         let mut kpm = Client::default();
         let lease = buck(LEASE);
         kpm.tick(&sys, &off("等待充电器类型稳定（30 秒）"), true, 0.0);
-        assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm", "kpm control ouc off",
+        assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm", VERSION_LINE, OFF,
             STATUS, INFO]);
+        assert_eq!(kpm.boosted_at(), None);
         kpm.tick(&sys, &lease, true, 1.0);
         assert_eq!(calls(&sys), [LEASE_LINE, STATUS, INFO]);
+        assert_eq!(kpm.boosted_at(), Some(1.0));
         let report = kpm.report(&lease, true, 1.0);
-        assert!(report.loaded && report.sig_ok && report.hooked && report.enabled && report.lease);
+        assert!(report.loaded && report.enabled && report.lease && !report.outdated);
+        assert_eq!((report.sig_ok, report.hooked, report.version), (Some(true), Some(true), Some(200)));
         assert_eq!((report.values, report.reason.as_str()), (Some(FULL), "已提升 PD 固定档：输入 3000 mA，充电 4000 mA"));
         assert!(!report.qc3b.lease && !report.qc3b.active && report.qc3b.vbus_mv.is_none());
         assert!(kpm.leased(8.9) && !kpm.leased(9.0));
@@ -571,7 +781,7 @@ mod tests {
         for now in [7.0, 8.0] {
             kpm.tick(&sys, &off("未连接有线充电器"), true, now);
         }
-        assert_eq!(calls(&sys), ["kpm control ouc off", STATUS, INFO]);
+        assert_eq!(calls(&sys), [OFF, STATUS, INFO]);
         let report = kpm.report(&off("未连接有线充电器"), true, 8.0);
         assert!(report.loaded && !report.lease && report.values.is_none());
         assert_eq!(report.reason, "未连接有线充电器");
@@ -580,19 +790,47 @@ mod tests {
             kpm.tick(&sys, &off("未连接有线充电器"), true, f64::from(now));
         }
         assert_eq!(calls(&sys), [STATUS, INFO]);
+        assert_eq!(kpm.boosted_at(), Some(1.0));
     }
 
     #[test]
-    fn a_loaded_kpm_gets_off_at_startup_without_reloading() {
+    fn a_loaded_kpm_gets_off_at_startup_and_no_polls_while_boost_is_off() {
         let sys = FakeSys::default();
         reply(&sys, "kpm list", Some("ouc\n"));
         reply(&sys, STATUS, Some("3"));
+        v2(&sys);
         let mut kpm = Client::default();
         kpm.tick(&sys, &off("协议提升未开启"), false, 0.0);
         kpm.tick(&sys, &off("协议提升未开启"), false, 1.0);
-        assert_eq!(calls(&sys), ["kpm list", "kpm control ouc off", STATUS, INFO]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO]);
         let report = kpm.report(&off("协议提升未开启"), false, 1.0);
-        assert!(report.loaded && report.sig_ok && report.hooked && !report.enabled && !report.lease);
+        assert!(report.loaded && !report.enabled && !report.lease);
+        assert_eq!((report.sig_ok, report.hooked), (Some(true), Some(true)));
+        for now in 2..100 {
+            kpm.tick(&sys, &off("协议提升未开启"), false, f64::from(now));
+        }
+        assert!(calls(&sys).is_empty());
+        // Turning boost on polls once at once, then on the idle cadence.
+        for now in 100..131 {
+            kpm.tick(&sys, &off("等待充电器类型稳定（30 秒）"), true, f64::from(now));
+        }
+        assert_eq!(calls(&sys), [STATUS, INFO, STATUS, INFO]);
+        kpm.tick(&sys, &buck(LEASE), true, 131.0);
+        assert_eq!(calls(&sys), [LEASE_LINE, STATUS, INFO]);
+        // Turned off again: "off", one poll, then polls only while the KPM
+        // is still stepping VBUS back.
+        reply(&sys, STATUS, Some(&(3 | 128).to_string()));
+        kpm.tick(&sys, &off("协议提升未开启"), false, 132.0);
+        assert_eq!(calls(&sys), [OFF, STATUS, INFO]);
+        for now in 133..138 {
+            kpm.tick(&sys, &off("协议提升未开启"), false, f64::from(now));
+        }
+        assert_eq!(calls(&sys), [STATUS, INFO]);
+        reply(&sys, STATUS, Some("3"));
+        for now in 138..300 {
+            kpm.tick(&sys, &off("协议提升未开启"), false, f64::from(now));
+        }
+        assert_eq!(calls(&sys), [STATUS, INFO]);
     }
 
     #[test]
@@ -601,15 +839,16 @@ mod tests {
         reply(&sys, "kpm list", Some("ouc"));
         reply(&sys, STATUS, Some("3"));
         reply(&sys, LEASE_LINE, Some("-22"));
+        v2(&sys);
         let mut kpm = Client::default();
         let lease = buck(LEASE);
         kpm.tick(&sys, &lease, true, 0.0);
-        assert_eq!(calls(&sys), ["kpm list", LEASE_LINE, "kpm control ouc off"]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, LEASE_LINE, OFF]);
         let report = kpm.report(&lease, true, 0.0);
         assert!(!report.lease);
         assert_eq!(report.reason, "KPM 未接受续租，按原厂策略");
         kpm.tick(&sys, &lease, true, 1.0);
-        assert_eq!(calls(&sys), ["kpm list", STATUS, INFO]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, STATUS, INFO]);
         kpm.tick(&sys, &lease, true, 3.0);
         assert!(calls(&sys).is_empty());
         reply(&sys, LEASE_LINE, Some("0"));
@@ -626,15 +865,51 @@ mod tests {
         kpm.tick(&sys, &lease, true, 10.0);
         assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
         let report = kpm.report(&lease, true, 10.0);
-        assert!(!report.loaded && !report.lease && !report.sig_ok);
+        assert!(!report.loaded && !report.lease && report.sig_ok.is_none() && report.version.is_none());
         assert_eq!(report.reason, "KPM 加载失败，按原厂策略");
         for now in 11..70 {
             kpm.tick(&sys, &lease, true, f64::from(now));
         }
-        assert_eq!(calls(&sys), ["kpm list"]); // listed again at 40 s, load waits for 70 s
+        // Listed right after the failed load, then at 41 s; the load waits
+        // for 70 s and lists first.
+        assert_eq!(calls(&sys), ["kpm list", "kpm list"]);
         kpm.tick(&sys, &lease, true, 70.0);
         assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
         assert_eq!(kpm.report(&assist(ASSIST), true, 70.0).qc3b.reason, "KPM 加载失败，按原厂策略");
+    }
+
+    #[test]
+    fn a_timed_out_load_is_listed_before_any_retry() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some(""));
+        // Timed out, though the KPM did load.
+        reply(&sys, "kpm load /data/adb/modules/ouc/ouc.kpm", None);
+        reply(&sys, STATUS, Some("3"));
+        reply(&sys, LEASE_LINE, Some("0"));
+        v2(&sys);
+        let mut kpm = Client::default();
+        let lease = buck(LEASE);
+        kpm.tick(&sys, &lease, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", "kpm load /data/adb/modules/ouc/ouc.kpm"]);
+        assert_eq!(kpm.known_loaded(), None);
+        assert_eq!(kpm.report(&lease, true, 0.0).reason, "KPM 加载失败，按原厂策略");
+        // The next tick lists; a failed list does not lead to a load either.
+        reply(&sys, "kpm list", None);
+        for now in 1..31 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+        }
+        assert_eq!(calls(&sys), ["kpm list"]);
+        // `ouc` is listed: no second load.
+        reply(&sys, "kpm list", Some("ouc"));
+        kpm.tick(&sys, &lease, true, 31.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, LEASE_LINE, STATUS, INFO]);
+        let report = kpm.report(&lease, true, 31.0);
+        assert!(report.loaded && report.lease);
+        for now in 32..200 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+        }
+        let later = calls(&sys);
+        assert!(later.iter().all(|line| !line.starts_with("kpm list") && !line.starts_with("kpm load")), "{later:?}");
     }
 
     #[test]
@@ -642,12 +917,61 @@ mod tests {
         let sys = FakeSys::default();
         reply(&sys, "kpm list", Some("ouc"));
         reply(&sys, STATUS, Some("2"));
+        v2(&sys);
         let mut kpm = Client::default();
         let lease = buck(LEASE);
         kpm.tick(&sys, &lease, true, 0.0);
         let report = kpm.report(&lease, true, 0.0);
-        assert!(report.lease && !report.sig_ok && report.hooked);
+        assert!(report.lease);
+        assert_eq!((report.sig_ok, report.hooked), (Some(false), Some(true)));
         assert_eq!(report.reason, "KPM 签名校验未通过，提升不生效");
+    }
+
+    #[test]
+    fn outdated_kpm_gets_the_old_caps_and_no_qc3b() {
+        for old in [Some("-22"), Some("150")] {
+            let sys = FakeSys::default();
+            reply(&sys, "kpm list", Some("ouc"));
+            reply(&sys, STATUS, Some("7"));
+            reply(&sys, VERSION_LINE, old);
+            let mut kpm = Client::default();
+            kpm.tick(&sys, &buck(LEASE), true, 0.0);
+            // No qc3b-info query either.
+            assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, CAPPED_LINE, STATUS], "{old:?}");
+            let report = kpm.report(&buck(LEASE), true, 0.0);
+            assert!(report.lease && report.outdated);
+            assert_eq!(report.version, old.and_then(|text| text.parse().ok()));
+            assert_eq!(report.values, Some(capped(LEASE).values));
+            assert_eq!(report.reason, "已提升 PD 固定档：输入 2000 mA，充电 3600 mA（KPM 版本过旧，按旧上限）");
+            let plan = assist(ASSIST);
+            kpm.tick(&sys, &plan, true, 1.0);
+            assert_eq!(calls(&sys), [OFF, STATUS]);
+            assert_eq!(kpm.report(&plan, true, 1.0).qc3b.reason, UNSUPPORTED);
+            assert!(!kpm.leased(1.0));
+        }
+    }
+
+    #[test]
+    fn a_failed_version_query_is_retried_and_the_full_lease_follows() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, Some("7"));
+        reply(&sys, VERSION_LINE, None);
+        let mut kpm = Client::default();
+        let lease = buck(LEASE);
+        kpm.tick(&sys, &lease, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, CAPPED_LINE, STATUS]);
+        let report = kpm.report(&lease, true, 0.0);
+        assert!(report.outdated && report.version.is_none());
+        for now in 1..5 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+        }
+        assert_eq!(calls(&sys), [CAPPED_LINE]);
+        v2(&sys);
+        kpm.tick(&sys, &lease, true, 5.0);
+        assert_eq!(calls(&sys), [VERSION_LINE, LEASE_LINE, STATUS, INFO]);
+        let report = kpm.report(&lease, true, 5.0);
+        assert!(!report.outdated && report.version == Some(200) && report.values == Some(FULL));
     }
 
     #[test]
@@ -656,15 +980,17 @@ mod tests {
         reply(&sys, "kpm list", Some("ouc\n"));
         reply(&sys, STATUS, Some("3"));
         reply(&sys, INFO, Some(&info_word(4, 0, 0, 0)));
+        v2(&sys);
         let mut kpm = Client::default();
         kpm.tick(&sys, &off("等待充电器类型稳定（20 秒）"), true, 0.0);
-        assert_eq!(calls(&sys), ["kpm list", "kpm control ouc off", STATUS, INFO]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO]);
 
         let plan = assist(ASSIST);
         reply(&sys, STATUS, Some(&(3 | 64 | 128).to_string()));
         reply(&sys, INFO, Some(&info_word(8, 92, 170, 30)));
         kpm.tick(&sys, &plan, true, 1.0);
         assert_eq!(calls(&sys), [QC3B_LINE, STATUS, INFO]);
+        assert_eq!(kpm.boosted_at(), Some(1.0));
         let report = kpm.report(&plan, true, 1.0);
         assert!(report.loaded && !report.lease && report.values.is_none());
         assert_eq!(report.reason, "QC3 B 类走电荷泵，由 QC3 B 类升压处理");
@@ -682,6 +1008,7 @@ mod tests {
         assert_eq!(calls(&sys), [QC3B_LINE]);
         kpm.tick(&sys, &plan, true, 6.0);
         assert_eq!(calls(&sys), [STATUS, INFO]);
+        assert_eq!(kpm.boosted_at(), Some(1.0)); // same delta: no step
         // New settings go out at once.
         kpm.tick(&sys, &assist(Qc3b { vmax_mv: 9500, ibus_ma: 2500 }), true, 7.0);
         assert_eq!(calls(&sys), ["kpm control ouc qc3b 8000 9500 2500 20000"]);
@@ -693,6 +1020,7 @@ mod tests {
         let gone = off("未连接有线充电器");
         kpm.tick(&sys, &gone, true, 8.0);
         assert_eq!(calls(&sys), ["kpm control ouc qc3b off", STATUS, INFO]);
+        assert_eq!(kpm.boosted_at(), Some(8.0)); // stepped down
         let report = kpm.report(&gone, true, 8.0);
         assert_eq!(report.qc3b, Qc3bStatus {
             lease: false, active: true, delta_mv: Some(200), vbus_mv: Some(8600), ibus_ma: Some(0),
@@ -712,82 +1040,130 @@ mod tests {
     }
 
     #[test]
-    fn old_kpm_rejects_qc3b_once_and_keeps_the_buck_lease() {
-        let sys = FakeSys::default();
-        reply(&sys, "kpm list", Some("ouc"));
-        reply(&sys, STATUS, Some("3"));
-        reply(&sys, QC3B_LINE, Some("-22"));
-        reply(&sys, INFO, Some("-22"));
-        let mut kpm = Client::default();
-        let plan = assist(ASSIST);
-        kpm.tick(&sys, &plan, true, 0.0);
-        assert_eq!(calls(&sys), ["kpm list", "kpm control ouc off", QC3B_LINE, STATUS]);
-        let report = kpm.report(&plan, true, 0.0);
-        assert_eq!(report.qc3b, Qc3bStatus { reason: "补丁不支持 QC3 B 升压".into(), ..Qc3bStatus::default() });
-        assert!(!kpm.leased(0.0));
-        // No retries, no "qc3b off", no qc3b-info: only the idle status polls.
-        for now in 1..100 {
-            kpm.tick(&sys, &plan, true, f64::from(now));
+    fn kpm_without_qc3b_support_rejects_it_once_and_keeps_the_buck_lease() {
+        for missing in ["-22", "-2"] {
+            let sys = FakeSys::default();
+            reply(&sys, "kpm list", Some("ouc"));
+            reply(&sys, STATUS, Some("3"));
+            reply(&sys, QC3B_LINE, Some(missing));
+            reply(&sys, INFO, Some(missing));
+            v2(&sys);
+            let mut kpm = Client::default();
+            let plan = assist(ASSIST);
+            kpm.tick(&sys, &plan, true, 0.0);
+            assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, QC3B_LINE, STATUS], "{missing}");
+            let report = kpm.report(&plan, true, 0.0);
+            assert_eq!(report.qc3b, Qc3bStatus { reason: UNSUPPORTED.into(), ..Qc3bStatus::default() });
+            assert!(!kpm.leased(0.0) && !report.outdated);
+            // No retries, no "qc3b off", no qc3b-info: only the idle status polls.
+            for now in 1..100 {
+                kpm.tick(&sys, &plan, true, f64::from(now));
+            }
+            assert_eq!(calls(&sys), [STATUS, STATUS, STATUS]);
+            // The Buck lease is unaffected.
+            let pd = buck(LEASE);
+            kpm.tick(&sys, &pd, true, 100.0);
+            assert_eq!(calls(&sys), [LEASE_LINE, STATUS]);
+            let report = kpm.report(&pd, true, 100.0);
+            assert!(report.lease);
+            assert_eq!(report.qc3b.reason, "当前充电器不是 QC3 B 类");
         }
-        assert_eq!(calls(&sys), [STATUS, STATUS, STATUS]);
-        // The Buck lease is unaffected.
-        let pd = buck(LEASE);
-        kpm.tick(&sys, &pd, true, 100.0);
-        assert_eq!(calls(&sys), [LEASE_LINE, STATUS]);
-        let report = kpm.report(&pd, true, 100.0);
-        assert!(report.lease);
-        assert_eq!(report.qc3b.reason, "当前充电器不是 QC3 B 类");
     }
 
     #[test]
-    fn old_kpm_found_by_the_info_query_until_a_kpm_is_listed_again() {
+    fn missing_qc3b_found_by_the_info_query_until_a_kpm_is_listed_again() {
         let sys = FakeSys::default();
         reply(&sys, "kpm list", Some("ouc"));
         reply(&sys, STATUS, Some("3"));
         reply(&sys, INFO, Some("-22"));
+        v2(&sys);
         let mut kpm = Client::default();
         kpm.tick(&sys, &off("等待充电器类型稳定（20 秒）"), true, 0.0);
-        assert_eq!(calls(&sys), ["kpm list", "kpm control ouc off", STATUS, INFO]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO]);
         let plan = assist(ASSIST);
         kpm.tick(&sys, &plan, true, 20.0);
         assert!(calls(&sys).is_empty());
-        assert_eq!(kpm.report(&plan, true, 20.0).qc3b.reason, "补丁不支持 QC3 B 升压");
+        assert_eq!(kpm.report(&plan, true, 20.0).qc3b.reason, UNSUPPORTED);
         // The status poll fails (unloaded), the next list finds a KPM again:
         // it may be a newer build.
         reply(&sys, STATUS, None);
         kpm.tick(&sys, &plan, true, 30.0);
         assert_eq!(calls(&sys), [STATUS]);
+        let report = kpm.report(&plan, true, 30.0);
+        // Still listed as far as oucd knows, but no status word this cycle.
+        assert!(report.loaded && report.sig_ok.is_none() && report.hooked.is_none());
         reply(&sys, STATUS, Some("67"));
         reply(&sys, INFO, Some(&info_word(1, 0, 0, 0)));
         kpm.tick(&sys, &plan, true, 31.0);
-        assert_eq!(calls(&sys), ["kpm list", QC3B_LINE, STATUS, INFO]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, QC3B_LINE, STATUS, INFO]);
         let report = kpm.report(&plan, true, 31.0);
         assert!(report.qc3b.lease && !report.qc3b.active && kpm.leased(31.0));
         assert_eq!((report.qc3b.reason.as_str(), report.qc3b.vbus_mv), ("未租约", Some(0)));
     }
 
     #[test]
-    fn failed_qc3b_command_retries_after_a_minute() {
+    fn failed_qc3b_command_backs_off_four_eight_sixteen_thirty_seconds() {
         let sys = FakeSys::default();
         reply(&sys, "kpm list", Some("ouc"));
         reply(&sys, STATUS, Some("3"));
         reply(&sys, INFO, Some(&info_word(0, 0, 0, 0)));
-        reply(&sys, QC3B_LINE, None);
+        reply(&sys, QC3B_LINE, None); // ksud failed or timed out
+        v2(&sys);
         let mut kpm = Client::default();
         let plan = assist(ASSIST);
         kpm.tick(&sys, &plan, true, 0.0);
-        assert_eq!(calls(&sys), ["kpm list", "kpm control ouc off", QC3B_LINE, STATUS, INFO]);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, QC3B_LINE, STATUS, INFO]);
         let report = kpm.report(&plan, true, 0.0);
-        assert_eq!((report.qc3b.reason.as_str(), report.qc3b.vbus_mv), ("补丁不支持 QC3 B 升压", None));
+        assert_eq!((report.qc3b.reason.as_str(), report.qc3b.vbus_mv), ("ksud 调用失败", None));
         assert!(!kpm.leased(0.0));
-        for now in 1..60 {
+        let mut attempts = Vec::new();
+        for now in 1..=100 {
             kpm.tick(&sys, &plan, true, f64::from(now));
+            if calls(&sys).iter().any(|line| line == QC3B_LINE) {
+                attempts.push(now);
+            }
         }
-        assert_eq!(calls(&sys), [STATUS, INFO]);
+        assert_eq!(attempts, [4, 12, 28, 58, 88]);
+        assert_eq!(kpm.report(&plan, true, 100.0).qc3b.reason, "ksud 调用失败");
         reply(&sys, QC3B_LINE, Some("0"));
-        kpm.tick(&sys, &plan, true, 60.0);
+        kpm.tick(&sys, &plan, true, 118.0);
         assert_eq!(calls(&sys), [QC3B_LINE, STATUS, INFO]);
-        assert_eq!(kpm.report(&plan, true, 60.0).qc3b.reason, "等待 KPM 数据");
-        assert!(kpm.leased(60.0));
+        assert_eq!(kpm.report(&plan, true, 118.0).qc3b.reason, "等待 KPM 数据");
+        assert!(kpm.leased(118.0));
+        // A KPM reply other than -EINVAL / -ENOENT backs off the same way.
+        reply(&sys, QC3B_LINE, Some("-16"));
+        kpm.tick(&sys, &plan, true, 122.0);
+        assert_eq!(calls(&sys), [QC3B_LINE, "kpm control ouc qc3b off"]);
+        assert_eq!(kpm.report(&plan, true, 122.0).qc3b.reason, "ksud 调用失败");
+    }
+
+    #[test]
+    fn a_failing_status_poll_keeps_the_kpm_and_relists_on_the_poll_cadence() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, None);
+        v2(&sys);
+        let mut kpm = Client::default();
+        let lease = buck(LEASE);
+        kpm.tick(&sys, &lease, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, LEASE_LINE, STATUS]);
+        let report = kpm.report(&lease, true, 0.0);
+        assert!(report.loaded && report.lease && report.sig_ok.is_none() && report.hooked.is_none());
+        assert_eq!(kpm.known_loaded(), Some(true));
+        let mut lists = Vec::new();
+        for now in 1..=10 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+            if calls(&sys).iter().any(|line| line == "kpm list") {
+                lists.push(now);
+            }
+        }
+        // One list after each failed poll (5 s apart while leased), not every tick.
+        assert_eq!(lists, [1, 6]);
+        assert!(kpm.report(&lease, true, 10.0).lease);
+        // The status word comes back.
+        reply(&sys, STATUS, Some("7"));
+        kpm.tick(&sys, &lease, true, 15.0);
+        let report = kpm.report(&lease, true, 15.0);
+        assert_eq!((report.sig_ok, report.hooked), (Some(true), Some(true)));
     }
 }

@@ -162,6 +162,7 @@ pub fn reason_text(code: u32) -> String {
         10 => "电池电压或电流到上限，降压",
         11 => "已到上限，保持",
         12 => "退回基准电压",
+        13 => "VBUS 与记录不符",
         other => return format!("未知原因（{other}）"),
     }
     .into()
@@ -233,6 +234,9 @@ pub struct Client {
     // the KPM is gone. A failed list keeps what was known.
     loaded: Option<bool>,
     listed: bool,
+    // A status poll failed: list again (on the poll cadence) to see whether
+    // the KPM is still there, keeping the last known state meanwhile.
+    relist: bool,
     list_failed: bool,
     next_list: f64,
     next_load: f64,
@@ -271,15 +275,20 @@ impl Client {
         }
         self.wanted = wanted;
         // Once at startup, to clear a lease a previous instance left; then
-        // only while boost is wanted.
-        if self.loaded != Some(true) && now >= self.next_list && (wanted || !self.listed) {
+        // only while boost is wanted, or to check after a failed poll.
+        let list = self.loaded != Some(true) && (wanted || !self.listed);
+        if (list || self.relist) && now >= self.next_list {
             self.listed = true;
             self.next_list = now + LIST_S;
             match loaded(sys) {
                 Ok(found) => {
                     self.list_failed = false;
                     self.loaded = Some(found);
-                    self.next_status = now;
+                    // After a failed poll the next one keeps its cadence.
+                    if !self.relist {
+                        self.next_status = now;
+                    }
+                    self.relist = false;
                     self.forget();
                 }
                 Err(_) => self.list_failed = true,
@@ -439,10 +448,11 @@ impl Client {
                 }
             }
             Err(_) => {
-                // Unloaded behind our back, or ksud failed: list again.
+                // Unloaded behind our back, or ksud failed: no status word
+                // this cycle (sig_ok / hooked null); list again.
                 self.word = None;
                 self.info = None;
-                self.loaded = None;
+                self.relist = true;
                 self.next_list = now;
             }
         }
@@ -634,11 +644,11 @@ mod tests {
             reply(&sys, INFO, bad);
             assert!(qc3b_info(&sys).is_err(), "{bad:?}");
         }
-        let texts: Vec<_> = (0..=13).map(reason_text).collect();
+        let texts: Vec<_> = (0..=14).map(reason_text).collect();
         assert_eq!(texts, [
             "暂无数据", "未租约", "非 B 类或非平台 QC", "签名不符，不调压", "电荷泵未在调节", "原厂本轮已调压",
             "调压间隔未到", "读数失败", "升压中", "电流或功率到上限，降压", "电池电压或电流到上限，降压",
-            "已到上限，保持", "退回基准电压", "未知原因（13）",
+            "已到上限，保持", "退回基准电压", "VBUS 与记录不符", "未知原因（14）",
         ]);
     }
 
@@ -1030,7 +1040,8 @@ mod tests {
         kpm.tick(&sys, &plan, true, 30.0);
         assert_eq!(calls(&sys), [STATUS]);
         let report = kpm.report(&plan, true, 30.0);
-        assert!(!report.loaded && report.sig_ok.is_none() && report.hooked.is_none());
+        // Still listed as far as oucd knows, but no status word this cycle.
+        assert!(report.loaded && report.sig_ok.is_none() && report.hooked.is_none());
         reply(&sys, STATUS, Some("67"));
         reply(&sys, INFO, Some(&info_word(1, 0, 0, 0)));
         kpm.tick(&sys, &plan, true, 31.0);
@@ -1074,5 +1085,35 @@ mod tests {
         kpm.tick(&sys, &plan, true, 122.0);
         assert_eq!(calls(&sys), [QC3B_LINE, "kpm control ouc qc3b off"]);
         assert_eq!(kpm.report(&plan, true, 122.0).qc3b.reason, "ksud 调用失败");
+    }
+
+    #[test]
+    fn a_failing_status_poll_keeps_the_kpm_and_relists_on_the_poll_cadence() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, None);
+        v2(&sys);
+        let mut kpm = Client::default();
+        let lease = buck(LEASE);
+        kpm.tick(&sys, &lease, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, LEASE_LINE, STATUS]);
+        let report = kpm.report(&lease, true, 0.0);
+        assert!(report.loaded && report.lease && report.sig_ok.is_none() && report.hooked.is_none());
+        assert_eq!(kpm.known_loaded(), Some(true));
+        let mut lists = Vec::new();
+        for now in 1..=10 {
+            kpm.tick(&sys, &lease, true, f64::from(now));
+            if calls(&sys).iter().any(|line| line == "kpm list") {
+                lists.push(now);
+            }
+        }
+        // One list after each failed poll (5 s apart while leased), not every tick.
+        assert_eq!(lists, [1, 6]);
+        assert!(kpm.report(&lease, true, 10.0).lease);
+        // The status word comes back.
+        reply(&sys, STATUS, Some("7"));
+        kpm.tick(&sys, &lease, true, 15.0);
+        let report = kpm.report(&lease, true, 15.0);
+        assert_eq!((report.sig_ok, report.hooked), (Some(true), Some(true)));
     }
 }

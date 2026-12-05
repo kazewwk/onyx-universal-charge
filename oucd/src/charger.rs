@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+use std::ops::RangeInclusive;
+
 use serde::Serialize;
 
 use crate::sensors::{milli, power};
@@ -7,6 +9,10 @@ use crate::sys::{decimal, read_num, Sys};
 const USB: &str = "/sys/class/power_supply/usb";
 const QCOM: &str = "/sys/class/qcom-battery";
 const AUTH: &str = "/sys/devices/platform/soc/soc:mca_strategy_pd_auth";
+// On the charge pump path usb/current_now reads 0; the pump reports IBUS
+// itself, in mA, and VBUS in mV (read only if usb/voltage_now gives none).
+const CP_IBUS: &str = "/sys/class/xm_power/cp_master/ibus";
+const CP_VBUS: &str = "/sys/class/xm_power/cp_master/vbus";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,14 +132,33 @@ impl ChargerReader {
         } else {
             Proto::None
         };
-        let vbus_mv = milli(sys, &format!("{USB}/voltage_now"));
-        let ibus_ma = milli(sys, &format!("{USB}/current_now"));
+        let path = proto.path();
+        let (vbus_mv, ibus_ma) = bus(sys, path);
         Charger {
-            online, proto, label: proto.label(), path: proto.path(), vbus_mv, ibus_ma,
+            online, proto, label: proto.label(), path, vbus_mv, ibus_ma,
             power_mw: power(vbus_mv, ibus_ma), xiaomi: self.xiaomi_seen,
             auth_readable: proto == Proto::Pd && auth_flags().iter().all(|path| flag(sys, path).is_some()),
         }
     }
+}
+
+// VBUS (mV) and IBUS (mA). On the charge pump path a positive cp_master
+// IBUS wins; 0 (pump idle, Buck charging) or unreadable falls back to usb.
+// A charge pump value outside a sane range counts as unreadable.
+fn bus(sys: &impl Sys, path: Path) -> (Option<i64>, Option<i64>) {
+    let vbus_mv = milli(sys, &format!("{USB}/voltage_now"));
+    let ibus_ma = milli(sys, &format!("{USB}/current_now"));
+    if path != Path::Cp {
+        return (vbus_mv, ibus_ma);
+    }
+    let pump = |file: &str, sane: RangeInclusive<i64>| read_num::<i64>(sys, file).filter(|value| sane.contains(value));
+    let ibus_ma = match (pump(CP_IBUS, 0..=12_000), ibus_ma) {
+        (Some(ma), _) if ma > 0 => Some(ma),
+        (pump_ma, None) => pump_ma,
+        (_, usb_ma) => usb_ma,
+    };
+    let vbus_mv = if vbus_mv.is_some_and(|mv| mv > 0) { vbus_mv } else { pump(CP_VBUS, 2_000..=25_000).or(vbus_mv) };
+    (vbus_mv, ibus_ma)
 }
 
 fn auth_flags() -> [String; 3] {
@@ -208,5 +233,54 @@ mod tests {
         sys.put(&format!("{USB}/online"), "0");
         assert!(!reader.read(&sys).xiaomi);
         assert!(!json!(plain).as_object().unwrap().contains_key("xiaomi"));
+    }
+
+    #[test]
+    fn charge_pump_ibus_comes_from_cp_master() {
+        let sys = FakeSys::default();
+        let mut reader = ChargerReader::default();
+        let (vbus, ibus) = (format!("{USB}/voltage_now"), format!("{USB}/current_now"));
+        sys.put(&format!("{USB}/online"), "1");
+        sys.put(&vbus, "8800000");
+        sys.put(&ibus, "0");
+        sys.put(CP_IBUS, "1700\n");
+        sys.put(CP_VBUS, "8790\n");
+        sys.put(&format!("{QCOM}/real_type"), "HVDCP_3_B");
+        let qc3b = reader.read(&sys);
+        assert_eq!((qc3b.path, qc3b.vbus_mv, qc3b.ibus_ma, qc3b.power_mw), (Path::Cp, Some(8800), Some(1700), Some(14960)));
+        sys.put(&format!("{AUTH}/adapter_svid"), "0x2717");
+        sys.put(&format!("{QCOM}/real_type"), "PD_PPS");
+        sys.put(CP_IBUS, "270");
+        let mipps = reader.read(&sys);
+        assert_eq!((mipps.proto, mipps.ibus_ma, mipps.power_mw), (Proto::Mipps, Some(270), Some(2376)));
+        // Unreadable, out of range, or 0 with the pump idle: usb/current_now.
+        sys.put(&ibus, "450000");
+        for pump in ["", "x", "-5", "1700000", "0"] {
+            sys.put(CP_IBUS, pump);
+            assert_eq!(reader.read(&sys).ibus_ma, Some(450), "{pump:?}");
+        }
+        sys.put(&ibus, "0");
+        assert_eq!(reader.read(&sys).ibus_ma, Some(0));
+        sys.put(&ibus, "");
+        assert_eq!(reader.read(&sys).ibus_ma, Some(0));
+        sys.put(CP_IBUS, "");
+        assert_eq!(reader.read(&sys).ibus_ma, None);
+        // VBUS stays on usb; the pump's only when usb gives 0 or nothing.
+        sys.put(&vbus, "0");
+        assert_eq!(reader.read(&sys).vbus_mv, Some(8790));
+        sys.put(&vbus, "");
+        assert_eq!(reader.read(&sys).vbus_mv, Some(8790));
+        sys.put(CP_VBUS, "8790000"); // not mV
+        assert_eq!(reader.read(&sys).vbus_mv, None);
+        sys.put(&vbus, "0");
+        assert_eq!(reader.read(&sys).vbus_mv, Some(0));
+        // Buck: usb only.
+        sys.put(&format!("{QCOM}/real_type"), "HVDCP");
+        sys.put(CP_IBUS, "1700");
+        sys.put(CP_VBUS, "8790");
+        sys.put(&vbus, "9000000");
+        sys.put(&ibus, "0");
+        let buck = reader.read(&sys);
+        assert_eq!((buck.path, buck.vbus_mv, buck.ibus_ma, buck.power_mw), (Path::Buck, Some(9000), Some(0), Some(0)));
     }
 }

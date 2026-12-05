@@ -160,9 +160,16 @@ pub fn reason_text(code: u32) -> String {
         8 => "升压中",
         9 => "电流或功率到上限，降压",
         10 => "电池电压或电流到上限，降压",
+        // KPM 0.2.0 and older; 0.2.1 reports which limit holds (14-19).
         11 => "已到上限，保持",
         12 => "退回基准电压",
         13 => "VBUS 与记录不符",
+        14 => "电压记录已到上限",
+        15 => "充电器电流已到上限",
+        16 => "功率已到上限",
+        17 => "电池电流已到上限",
+        18 => "电池电压接近满充",
+        19 => "充电器不跟随升压，本次插入不再升",
         other => return format!("未知原因（{other}）"),
     }
     .into()
@@ -653,11 +660,12 @@ mod tests {
             reply(&sys, INFO, bad);
             assert!(qc3b_info(&sys).is_err(), "{bad:?}");
         }
-        let texts: Vec<_> = (0..=14).map(reason_text).collect();
+        let texts: Vec<_> = (0..=20).map(reason_text).collect();
         assert_eq!(texts, [
             "暂无数据", "未租约", "非 B 类或非平台 QC", "签名不符，不调压", "电荷泵未在调节", "原厂本轮已调压",
             "调压间隔未到", "读数失败", "升压中", "电流或功率到上限，降压", "电池电压或电流到上限，降压",
-            "已到上限，保持", "退回基准电压", "VBUS 与记录不符", "未知原因（14）",
+            "已到上限，保持", "退回基准电压", "VBUS 与记录不符", "电压记录已到上限", "充电器电流已到上限",
+            "功率已到上限", "电池电流已到上限", "电池电压接近满充", "充电器不跟随升压，本次插入不再升", "未知原因（20）",
         ]);
     }
 
@@ -972,6 +980,19 @@ mod tests {
         assert_eq!(calls(&sys), [VERSION_LINE, LEASE_LINE, STATUS, INFO]);
         let report = kpm.report(&lease, true, 5.0);
         assert!(!report.outdated && report.version == Some(200) && report.values == Some(FULL));
+    }
+
+    #[test]
+    fn a_newer_kpm_is_not_outdated() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, Some("7"));
+        reply(&sys, VERSION_LINE, Some("201\n")); // 0.2.1
+        let mut kpm = Client::default();
+        kpm.tick(&sys, &buck(LEASE), true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, LEASE_LINE, STATUS, INFO]);
+        let report = kpm.report(&buck(LEASE), true, 0.0);
+        assert!(!report.outdated && report.version == Some(201) && report.values == Some(FULL));
     }
 
     #[test]

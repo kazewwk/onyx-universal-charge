@@ -386,6 +386,46 @@ static void test_up_limits(void)
     sim_round(&m);
     EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000, "one step below vmax: up to exactly vmax");
 
+    /* The last up step may be shortened to land on vmax: off-grid stock record 2 VBAT + delta_volt. */
+    sim_init(&m, 8820);
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000 && m.set_volt_calls == 1 &&
+               m.s.base_mv == 8820 && m.s.verify && m.s.step_to_mv == 9000,
+           "record 8820, vmax 9000: up to exactly 9000 (180 mV)");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.s.verify && m.s.no_follow == 0 && m.s.gain_ma == 360 &&
+               m.set_volt_calls == 1,
+           "VBUS +180 followed (gain 360), then at vmax: hold");
+    m.r.ibus_ma = 2401;
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_DOWN_BUS && m.v.cur_adp_volt == 8820 && m.set_volt_calls == 2,
+           "down from 9000 stops at base 8820");
+    sim_init(&m, 8920);
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "record 8920, vmax 9000: hold (80 mV room)");
+    sim_init(&m, 8900);
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000, "record 8900, vmax 9000: up (100 mV room)");
+    sim_init(&m, 9000);
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "record 9000, vmax 9000: hold");
+    sim_init(&m, 8600);
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 8800, "record 8600, vmax 9000: 8800 as before");
+    sim_init(&m, 8820);
+    m.lease.limits.pmax_mw = 16200;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9000,
+           "power checks the target: 9000 x (1000 + 800) = 16.2 W fits 16.2 W");
+    sim_init(&m, 8820);
+    m.lease.limits.pmax_mw = 16199;
+    sim_round(&m);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_POWER && !m.set_volt_calls, "... and holds at 16.199 W");
+    EXPECT(ouc_qc3b_up_target(8600, 9000) == 8800 && ouc_qc3b_up_target(8820, 9000) == 9000 &&
+               ouc_qc3b_up_target(8900, 9000) == 9000 && ouc_qc3b_up_target(8901, 9000) == 0 &&
+               ouc_qc3b_up_target(9000, 9000) == 0 && ouc_qc3b_up_target(9400, 9500) == 9500,
+           "up target: min(cur + 200, vmax), at least 100 mV");
+
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 9500;
     m.lease.limits.ibus_ma = 2500;
@@ -916,7 +956,7 @@ static int hold_round(unsigned int terms)
 {
     struct sim m;
 
-    sim_prime(&m, 8400, terms & H_VMAX ? 8900 : 8600); /* 8900 + 200 > vmax 9000 */
+    sim_prime(&m, 8400, terms & H_VMAX ? 8920 : 8600); /* 8920: under 100 mV to vmax 9000 */
     m.lease.limits.pmax_mw = terms & H_POWER ? 15000 : 22000;
     if (terms & H_IBUS)
         m.r.ibus_ma = 1600;        /* 1600 + 800 > 2300 + 50 */
@@ -936,7 +976,7 @@ static void test_hold_reasons(void)
     int wrong = 0, eleven = 0;
 
     EXPECT(hold_round(0) == -1, "hold cases: with room everywhere the round steps up");
-    EXPECT(hold_round(H_VMAX) == OUC_QC3B_R_HOLD_VMAX, "cur + 200 > vmax: reason 14");
+    EXPECT(hold_round(H_VMAX) == OUC_QC3B_R_HOLD_VMAX, "under 100 mV to vmax: reason 14");
     EXPECT(hold_round(H_IBUS) == OUC_QC3B_R_HOLD_IBUS, "IBUS + gain > cap + 50: reason 15");
     EXPECT(hold_round(H_POWER) == OUC_QC3B_R_HOLD_POWER, "(cur + 200) x (IBUS + gain) > pmax: reason 16");
     EXPECT(hold_round(H_IBAT) == OUC_QC3B_R_HOLD_IBAT, "IBAT + 2 gain >= IBAT cap: reason 17");
@@ -1177,7 +1217,10 @@ static void test_hard_caps(void)
     m.lease.limits.pmax_mw = 40000;
     m.r.ibus_ma = 500;
     sim_round(&m);
-    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && !m.set_volt_calls, "VBUS never above 9500");
+    EXPECT(m.plan.reason == OUC_QC3B_R_UP && m.v.cur_adp_volt == 9500, "vmax 12000 is 9500: a 100 mV last step");
+    sim_after(&m, 700);
+    EXPECT(m.plan.reason == OUC_QC3B_R_HOLD_VMAX && m.v.cur_adp_volt == 9500 && m.set_volt_calls == 1,
+           "VBUS never above 9500");
     sim_prime(&m, 8400, 9000);
     m.lease.limits.vmax_mv = 12000;
     m.r.vbus_mv = 9701;
@@ -1211,6 +1254,8 @@ static void test_hard_caps(void)
     EXPECT(ouc_qc3b_target_safe(9300, 9100, 0), "safe: one step down without a lease");
     EXPECT(ouc_qc3b_target_safe(8500, 8400, 0), "safe: partial step down to base");
     EXPECT(ouc_qc3b_target_safe(8800, 9000, 12000), "safe: vmax above 9500 treated as 9500");
+    EXPECT(ouc_qc3b_target_safe(8820, 9000, 9000), "safe: shortened up step onto vmax");
+    EXPECT(!ouc_qc3b_target_safe(8820, 9020, 9000), "unsafe: a full step past vmax");
     EXPECT(!ouc_qc3b_target_safe(8400, 8800, 9500), "unsafe: two steps at once");
     EXPECT(!ouc_qc3b_target_safe(9400, 9600, 12000), "unsafe: above 9500");
     EXPECT(!ouc_qc3b_target_safe(9300, 9500, 9000), "unsafe: up past vmax");

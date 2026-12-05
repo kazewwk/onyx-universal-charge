@@ -109,9 +109,9 @@ enum {
     OUC_QC3B_R_RETURN = 12,        /* stepping back to the base voltage */
     OUC_QC3B_R_VBUS_MISMATCH = 13, /* measured VBUS disagrees with cur_adp_volt: no up step */
     /* hold: the first limit without room for one more step, checked in this order */
-    OUC_QC3B_R_HOLD_VMAX = 14,     /* cur_adp_volt + 200 > vmax */
+    OUC_QC3B_R_HOLD_VMAX = 14,     /* less than 100 mV between cur_adp_volt and vmax */
     OUC_QC3B_R_HOLD_IBUS = 15,     /* IBUS + gain > IBUS cap + 50 */
-    OUC_QC3B_R_HOLD_POWER = 16,    /* (cur + 200) x (IBUS + gain) > pmax */
+    OUC_QC3B_R_HOLD_POWER = 16,    /* up target x (IBUS + gain) > pmax */
     OUC_QC3B_R_HOLD_IBAT = 17,     /* IBAT + 2 gain >= IBAT cap (DT, div2_single vote, temp_max_cur) */
     OUC_QC3B_R_HOLD_VBAT = 18,     /* VBAT >= fv - delta_fv - 80 */
     OUC_QC3B_R_HOLD_NO_FOLLOW = 19, /* two steps in a row VBUS did not follow */

@@ -8,9 +8,9 @@
  *    QC3 defaults written into g_buckchg_info and restored right after.
  *  - QC3 B (optional, docs/13_kpm_v2.md 2.2): after the stock
  *    mca_qc_quick_charge_regulation() round, step the adapter by one absolute
- *    200 mV request (protocol_class_qc_set_volt) inside the leased VBUS, IBUS
- *    and power caps, checked against the measured VBUS, and step back to the
- *    session base when the lease ends or the module unloads.
+ *    request of up to 200 mV (protocol_class_qc_set_volt) inside the leased
+ *    VBUS, IBUS and power caps, checked against the measured VBUS, and step
+ *    back to the session base when the lease ends or the module unloads.
  *    Decisions live in ouc-qc3b.h, the driver layout in ouc-mca.h. If any of
  *    its symbols is missing the Buck lease still works.
  *    Each decision is logged to dmesg as "ouc: qc3b r=..." when its reason

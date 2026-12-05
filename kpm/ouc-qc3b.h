@@ -22,6 +22,12 @@
  *    VBUS > vmax + 200) and steps back to base ignore the 2 s interval; up
  *    steps keep it. A step in round n allows the next step in round n + 2 at
  *    the earliest, so the round in between always measures the last step.
+ *  - An up step targets min(cur + 200, vmax) and needs at least 100 mV of
+ *    room (else reason 14), so an off-grid stock record (2 VBAT + delta_volt,
+ *    e.g. 8820) still reaches vmax exactly. Every up check uses that target;
+ *    the follow check (VBUS moved 100 mV its way) is the same. Down steps,
+ *    the walk back and every grid value stay on the grid through the record
+ *    they start from.
  *  - Measured VBUS is trusted over cur_adp_volt: no up step while they differ
  *    by 300 mV or more (reason 13). After a step, the next good readings must
  *    show VBUS moved 100 mV its way; else cur_adp_volt is rolled back to the
@@ -50,6 +56,7 @@
 
 enum {
     OUC_QC3B_STEP_MV = 200,          /* one QC3 B step, MCA_QUICK_CHG_QC3B_DEFAULT_VSTEP */
+    OUC_QC3B_STEP_MIN_MV = 100,      /* an up step shortened to land on vmax is at least this */
     OUC_QC3B_INTERVAL_MS = 2000,     /* before an up step, since our last step */
     OUC_QC3B_STEP_ROUNDS = 2,        /* a step in round n allows the next one in round n + 2 */
     OUC_QC3B_STALE_MS = 10000,       /* a longer gap between calls starts a new session */
@@ -352,9 +359,9 @@ static inline long long ouc_qc3b_pmax_uw(const struct ouc_qc3b_lease *l)
 }
 
 /*
- * The 200 mV grid value nearest `vbus_mv` on the grid through `from_mv` (our
- * records are always base + n * 200), never above from_mv nor below the base;
- * a tie goes down.
+ * The 200 mV grid value nearest `vbus_mv` on the grid through `from_mv` (the
+ * record a step started from), never above from_mv nor below the base; a tie
+ * goes down.
  */
 static inline int ouc_qc3b_grid(int vbus_mv, int from_mv, int base_mv)
 {
@@ -412,9 +419,17 @@ static inline int ouc_qc3b_reanchor(struct ouc_qc3b_session *s, const struct ouc
     return 0;
 }
 
+/* Up target: one step, shortened to land exactly on vmax; 0 with less than 100 mV of room. */
+static inline int ouc_qc3b_up_target(int cur_mv, int vmax_mv)
+{
+    int target = ouc_qc3b_min(cur_mv + OUC_QC3B_STEP_MV, vmax_mv);
+
+    return target >= cur_mv + OUC_QC3B_STEP_MIN_MV ? target : 0;
+}
+
 /*
  * Up-step room, leased and nothing over a limit: 0 when every limit has room
- * for one more step, else the first one that has none (OUC_QC3B_R_HOLD_*).
+ * for the up target, else the first one that has none (OUC_QC3B_R_HOLD_*).
  * The order only picks the reason; any failing term holds.
  */
 static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct ouc_qc3b_observed *o,
@@ -422,9 +437,9 @@ static inline int ouc_qc3b_hold(const struct ouc_qc3b_session *s, const struct o
                                 int vmax_mv)
 {
     int gain = s->gain_ma;
-    int next = cur_mv + OUC_QC3B_STEP_MV;
+    int next = ouc_qc3b_up_target(cur_mv, vmax_mv);
 
-    if (next > vmax_mv)
+    if (!next)
         return OUC_QC3B_R_HOLD_VMAX;
     if (r->ibus_ma + gain > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_UP_HYS_MA)
         return OUC_QC3B_R_HOLD_IBUS;
@@ -530,7 +545,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
             return;
         }
         p->reason = OUC_QC3B_R_UP;
-        p->target_mv = cur + OUC_QC3B_STEP_MV;
+        p->target_mv = ouc_qc3b_up_target(cur, vmax); /* nonzero: ouc_qc3b_hold() passed */
     }
 }
 

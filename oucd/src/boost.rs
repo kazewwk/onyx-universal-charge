@@ -48,8 +48,13 @@ const TRIP_BOOT: &str = "充电器 30 分钟内两次在提升时断开，本次
 pub const PD: u32 = 1;
 pub const QC2: u32 = 2;
 pub const QC3: u32 = 4;
-// QC3 class B assist power cap (docs/13 §3: fixed, not configurable).
-pub const QC3B_PMAX_MW: u32 = 20000;
+// QC3 class B assist power cap (docs/13 §3: fixed, not configurable; the
+// KPM accepts 10000-22000).
+pub const QC3B_PMAX_MW: u32 = 22000;
+// The assist runs only from 20 % up to (not including) 85 % SOC; from 85 %
+// stock finishes the charge.
+const QC3B_SOC_MIN: i32 = 20;
+const QC3B_SOC_MAX: i32 = 85;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Values {
@@ -126,6 +131,8 @@ pub struct Input {
     pub disabled: bool,
     pub charger: Charger,
     pub batt_c: Option<f64>,
+    // Battery SOC (%), for the QC3 B assist window.
+    pub soc: Option<i32>,
     pub state: State,
     // A Buck or QC3 B lease was in force during this sample (counts VBUS
     // collapses and adapter trips).
@@ -365,6 +372,12 @@ impl Boost {
         if self.xiaomi {
             return Err(XIAOMI.into());
         }
+        match input.soc {
+            None => return Err("电量不可读".into()),
+            Some(soc) if soc < QC3B_SOC_MIN => return Err(format!("电量低于 {QC3B_SOC_MIN} %：原厂策略")),
+            Some(soc) if soc >= QC3B_SOC_MAX => return Err(format!("电量已到 {QC3B_SOC_MAX} %：交给原厂充满")),
+            Some(_) => {}
+        }
         self.ready(input, now, (!cfg.boost.qc3b).then_some("QC3 B 类升压已关闭"), QC_STABLE_S)?;
         Ok(Qc3b::from(&cfg.boost))
     }
@@ -374,7 +387,7 @@ impl Boost {
 mod tests {
     use super::*;
 
-    const ASSIST: Qc3b = Qc3b { vmax_mv: 9500, ibus_ma: 2300 };
+    const ASSIST: Qc3b = Qc3b { vmax_mv: 9500, ibus_ma: 2500 };
 
     struct Plug {
         boost: Boost,
@@ -387,7 +400,7 @@ mod tests {
             let mut plug = Self {
                 boost: Boost::default(),
                 input: Input {
-                    disabled: false, charger: Charger::default(), batt_c: Some(30.0),
+                    disabled: false, charger: Charger::default(), batt_c: Some(30.0), soc: Some(50),
                     state: State::Regulating, leased: false, boosted_at: None,
                 },
                 // The QC3 B assist is off by default; these tests cover it switched on.
@@ -687,6 +700,38 @@ mod tests {
         p.plug(Proto::Qc3b);
         p.at(1128.0);
         p.expect_assist(1148.0, Some(ASSIST), "");
+    }
+
+    #[test]
+    fn qc3b_assist_runs_from_twenty_to_below_eighty_five_percent() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        for (soc, want, reason) in [
+            (Some(19), None, "电量低于 20 %：原厂策略"),
+            (Some(20), Some(ASSIST), ""),
+            (Some(84), Some(ASSIST), ""),
+            (Some(85), None, "电量已到 85 %：交给原厂充满"),
+            (Some(100), None, "电量已到 85 %：交给原厂充满"),
+            (Some(0), None, "电量低于 20 %：原厂策略"),
+            (None, None, "电量不可读"),
+            (Some(50), Some(ASSIST), ""),
+        ] {
+            p.input.soc = soc;
+            p.expect_assist(1021.0, want, reason);
+        }
+        // After the charger checks, before the switch and the stability wait.
+        p.input.soc = Some(90);
+        p.cfg = p.cfg.set(&["boost.qc3b=0"]).unwrap();
+        p.expect_assist(1022.0, None, "电量已到 85 %");
+        p.input.charger.path = Path::Buck;
+        p.expect_assist(1023.0, None, "QC3 B 类未走电荷泵通路");
+        // The Buck lease has no SOC window.
+        p.plug(Proto::Qc2);
+        p.expect_assist(1024.0, None, "当前充电器不是 QC3 B 类");
+        p.expect(1044.0, QC2, "");
+        p.input.soc = None;
+        p.expect(1045.0, QC2, "");
     }
 
     #[test]

@@ -31,7 +31,7 @@ const CHG_MA: [i32; 2] = [500, 4000];
 // QC2's 9 V step is an 18 W (2 A) design; the default stays below it.
 const QC2_IN_DEFAULT: i32 = 1800;
 // QC3 class B assist (docs/13 §2.2): VBUS ceiling tiers and the charger-side
-// current cap. The 20 W power cap is fixed (boost::QC3B_PMAX_MW).
+// current cap. The 22 W power cap is fixed (boost::QC3B_PMAX_MW).
 const QC3B_VMAX: [i32; 3] = [8500, 9000, 9500];
 const QC3B_IBUS: [i32; 2] = [1000, 2500];
 // v0.3 caps of pd_in, pd_chg, qc2_in, qc2_chg. v0.3 saved every boost field,
@@ -213,14 +213,15 @@ impl Default for Config {
                 enabled: false, pd: true, qc2: true, qc3: true,
                 pd_in_ma: PD_IN[1], pd_chg_ma: CHG_MA[1], qc2_in_ma: QC2_IN_DEFAULT, qc2_chg_ma: CHG_MA[1],
                 qc3_in_ma: QC3_IN[1],
-                // Off until there is a safe exit: down requests never move VBUS, so a
-                // raise cannot be undone (docs/13 §5.4). A file without the key takes
-                // this default through the overlay in load_origin.
+                // Off by default: down requests never move VBUS, so a raise cannot be
+                // undone (docs/13 §5.4); only the KPM 0.2.4 safe exit (leaving the
+                // charge pump) ends it, and oucd requires that build. A file without
+                // the key takes this default through the overlay in load_origin.
                 qc3b: false,
                 // Stock records 2·VBAT + 300 mV on QC3 B (9.1 V at 4.41 V), so 9.0 V
                 // would stop the assist from stepping above VBAT 4.35 V; 9.5 V is stock's
                 // own QC adapter maximum.
-                qc3b_vmax_mv: QC3B_VMAX[2], qc3b_ibus_ma: 2300,
+                qc3b_vmax_mv: QC3B_VMAX[2], qc3b_ibus_ma: QC3B_IBUS[1],
             },
         }
     }
@@ -543,7 +544,7 @@ mod tests {
         let d = Config::default().boost;
         assert!(!d.enabled && d.pd && d.qc2 && d.qc3 && !d.qc3b);
         assert_eq!((d.pd_in_ma, d.pd_chg_ma, d.qc2_in_ma, d.qc2_chg_ma, d.qc3_in_ma), (3000, 4000, 1800, 4000, 2000));
-        assert_eq!((d.qc3b_vmax_mv, d.qc3b_ibus_ma), (9500, 2300));
+        assert_eq!((d.qc3b_vmax_mv, d.qc3b_ibus_ma), (9500, 2500));
         assert_eq!(limits()["boost"], json!({
             "pd_in_ma": [500, 3000], "pd_chg_ma": [500, 4000], "qc2_in_ma": [500, 2000],
             "qc2_chg_ma": [500, 4000], "qc3_in_ma": [500, 2000],
@@ -586,7 +587,7 @@ mod tests {
         assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (3000, 4000, 1800, 4000, 2000));
         // Everything else is kept; the qc3b fields take their defaults.
         assert_eq!((cfg.mode, b.enabled, b.pd, b.qc2, b.qc3), (Mode::Aggressive, true, true, false, true));
-        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9500, 2300));
+        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9500, 2500));
         // Saved with the qc3b fields it is a 0.4 file: no second lift.
         cfg.save(&sys).unwrap();
         let (cfg, origin) = Config::load_origin(&sys).unwrap();
@@ -668,7 +669,7 @@ mod tests {
         assert!(b.enabled && b.pd && !b.qc2 && b.qc3);
         assert_eq!((b.pd_in_ma, b.pd_chg_ma, b.qc2_in_ma, b.qc2_chg_ma, b.qc3_in_ma), (1500, 3300, 1400, 3300, 1500));
         // v0.1 had no QC3 class B assist: the 0.4 defaults apply.
-        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9500, 2300));
+        assert_eq!((b.qc3b, b.qc3b_vmax_mv, b.qc3b_ibus_ma), (false, 9500, 2500));
         cfg.save(&sys).unwrap();
         assert!(sys.exists(LEGACY));
         // Saved as v3: the old file no longer applies, even after a reset.

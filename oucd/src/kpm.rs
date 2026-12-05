@@ -30,6 +30,12 @@ const UNSUPPORTED: &str = "补丁不支持 QC3 B 升压";
 const KSUD_FAILED: &str = "ksud 调用失败";
 // `version` answers 200 for KPM 0.2.0; older builds have no such command.
 const KPM_V2: u32 = 200;
+// KPM 0.2.4 adds the QC3 B safe exit: after an up step on this plug-in it
+// moves stock off the charge pump when the raise cannot be held. A raise
+// cannot be undone otherwise (docs/13 §5.4), so an older or unknown version
+// gets no qc3b lease; the Buck lease keeps the KPM_V2 threshold.
+const KPM_SAFE_EXIT: u32 = 204;
+const QC3B_OUTDATED: &str = "内核补丁版本过旧（需 0.2.4 以上），QC3 B 升压不可用";
 // What an older KPM accepts (its caps; the v0.3 config limits).
 const OLD_CAPS: Values = Values { pd_in: 2000, pd_chg: 3600, qc2_in: 1600, qc2_chg: 3600, qc3_in: 2000 };
 const ST_SIG_OK: u32 = 1 << 0;
@@ -172,6 +178,8 @@ pub fn reason_text(code: u32) -> String {
         19 => "充电器不跟随升压，本次插入不再升",
         20 => "电压记录偏高，已按实测校正",
         21 => "降压请求无响应，本次插入停止辅助",
+        // KPM 0.2.4 safe exit: stock left the charge pump until unplug.
+        22 => "已退出电荷泵，交给普通充电（本次插入不再升压）",
         other => return format!("未知原因（{other}）"),
     }
     .into()
@@ -333,7 +341,7 @@ impl Client {
             _ => self.release(sys, now),
         }
         match &plan.qc3b {
-            Assist::On(qc3b) if self.loaded == Some(true) && !self.qc3b_unsupported && !outdated => {
+            Assist::On(qc3b) if self.loaded == Some(true) && !self.qc3b_unsupported && self.safe_exit() => {
                 self.renew_qc3b(sys, *qc3b, now);
             }
             _ => self.release_qc3b(sys, now),
@@ -357,6 +365,11 @@ impl Client {
     // Loaded, and its version is missing, older than 0.2.0 or not known yet.
     fn outdated(&self) -> bool {
         self.loaded == Some(true) && !self.version.flatten().is_some_and(|version| version >= KPM_V2)
+    }
+
+    // The loaded KPM is known to have the QC3 B safe exit.
+    fn safe_exit(&self) -> bool {
+        self.version.flatten().is_some_and(|version| version >= KPM_SAFE_EXIT)
     }
 
     fn renew(&mut self, sys: &impl Sys, lease: Lease, now: f64) {
@@ -533,17 +546,18 @@ impl Client {
             loaded, sig_ok: word.map(Word::sig_ok), hooked: word.map(Word::hooked), enabled,
             lease: lease.is_some(), values: lease.map(|lease| lease.values), reason,
             version: self.version.flatten().filter(|_| loaded), outdated,
-            qc3b: self.qc3b_report(&plan.qc3b, word, absent, outdated),
+            qc3b: self.qc3b_report(&plan.qc3b, word, absent),
         }
     }
 
-    fn qc3b_report(&self, assist: &Assist, word: Option<Word>, absent: &str, outdated: bool) -> Qc3bStatus {
+    fn qc3b_report(&self, assist: &Assist, word: Option<Word>, absent: &str) -> Qc3bStatus {
         // Code 0: the KPM has decided nothing yet, so the numbers mean nothing.
         let info = self.info.filter(|info| word.is_some() && info.code() != 0);
         let reason = match assist {
             Assist::Off(reason) => reason.clone(),
             Assist::On(_) if self.loaded != Some(true) => absent.into(),
-            Assist::On(_) if self.qc3b_unsupported || outdated => UNSUPPORTED.into(),
+            Assist::On(_) if !self.safe_exit() => QC3B_OUTDATED.into(),
+            Assist::On(_) if self.qc3b_unsupported => UNSUPPORTED.into(),
             Assist::On(_) if self.qc3b_failures > 0 => KSUD_FAILED.into(),
             Assist::On(_) => info.map_or_else(|| "等待 KPM 数据".into(), |info| reason_text(info.code())),
         };
@@ -566,7 +580,7 @@ mod tests {
     const LEASE_LINE: &str = "kpm control ouc lease 8000 1 3000 4000 1800 4000 2000";
     const CAPPED_LINE: &str = "kpm control ouc lease 8000 1 2000 3600 1600 3600 2000";
     const ASSIST: Qc3b = Qc3b { vmax_mv: 9000, ibus_ma: 2300 };
-    const QC3B_LINE: &str = "kpm control ouc qc3b 8000 9000 2300 20000";
+    const QC3B_LINE: &str = "kpm control ouc qc3b 8000 9000 2300 22000";
     const STATUS: &str = "kpm control ouc status";
     const INFO: &str = "kpm control ouc qc3b-info";
     const VERSION_LINE: &str = "kpm control ouc version";
@@ -584,6 +598,11 @@ mod tests {
     // A KPM 0.2.0 build.
     fn v2(sys: &FakeSys) {
         reply(sys, VERSION_LINE, Some("200\n"));
+    }
+
+    // KPM 0.2.4: the first build with the QC3 B safe exit.
+    fn safe_exit(sys: &FakeSys) {
+        reply(sys, VERSION_LINE, Some("204\n"));
     }
 
     fn off(reason: &str) -> Plan {
@@ -611,7 +630,7 @@ mod tests {
         assert_eq!(capped(small), small);
         assert_eq!(format!("kpm control ouc {}", qc3b_command(&ASSIST)), QC3B_LINE);
         let low = Qc3b { vmax_mv: 8500, ibus_ma: 1000 };
-        assert_eq!(qc3b_command(&low), "qc3b 8000 8500 1000 20000");
+        assert_eq!(qc3b_command(&low), "qc3b 8000 8500 1000 22000");
         // The config extremes pass the command allowlist.
         let sys = FakeSys::default();
         let high = Qc3b { vmax_mv: 9500, ibus_ma: 2500 };
@@ -662,13 +681,14 @@ mod tests {
             reply(&sys, INFO, bad);
             assert!(qc3b_info(&sys).is_err(), "{bad:?}");
         }
-        let texts: Vec<_> = (0..=22).map(reason_text).collect();
+        let texts: Vec<_> = (0..=23).map(reason_text).collect();
         assert_eq!(texts, [
             "暂无数据", "未租约", "非 B 类或非平台 QC", "签名不符，不调压", "电荷泵未在调节", "原厂本轮已调压",
             "调压间隔未到", "读数失败", "升压中", "电流或功率到上限，降压", "电池电压或电流到上限，降压",
             "已到上限，保持", "退回基准电压", "VBUS 与记录不符", "电压记录已到上限", "充电器电流已到上限",
             "功率已到上限", "电池电流已到上限", "电池电压接近满充", "充电器不跟随升压，本次插入不再升",
-            "电压记录偏高，已按实测校正", "降压请求无响应，本次插入停止辅助", "未知原因（22）",
+            "电压记录偏高，已按实测校正", "降压请求无响应，本次插入停止辅助",
+            "已退出电荷泵，交给普通充电（本次插入不再升压）", "未知原因（23）",
         ]);
     }
 
@@ -957,7 +977,7 @@ mod tests {
             let plan = assist(ASSIST);
             kpm.tick(&sys, &plan, true, 1.0);
             assert_eq!(calls(&sys), [OFF, STATUS]);
-            assert_eq!(kpm.report(&plan, true, 1.0).qc3b.reason, UNSUPPORTED);
+            assert_eq!(kpm.report(&plan, true, 1.0).qc3b.reason, QC3B_OUTDATED);
             assert!(!kpm.leased(1.0));
         }
     }
@@ -999,12 +1019,60 @@ mod tests {
     }
 
     #[test]
+    fn qc3b_needs_kpm_0_2_4_for_the_safe_exit() {
+        let plan = assist(ASSIST);
+        for old in ["200", "203"] {
+            let sys = FakeSys::default();
+            reply(&sys, "kpm list", Some("ouc"));
+            reply(&sys, STATUS, Some("3"));
+            reply(&sys, INFO, Some(&info_word(1, 0, 0, 0)));
+            reply(&sys, VERSION_LINE, Some(old));
+            let mut kpm = Client::default();
+            kpm.tick(&sys, &plan, true, 0.0);
+            // No qc3b command, ever.
+            assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO], "{old}");
+            let report = kpm.report(&plan, true, 0.0);
+            assert_eq!((report.qc3b.reason.as_str(), report.outdated), (QC3B_OUTDATED, false), "{old}");
+            assert!(!kpm.leased(0.0) && !report.qc3b.lease);
+            for now in 1..20 {
+                kpm.tick(&sys, &plan, true, f64::from(now));
+            }
+            assert!(calls(&sys).is_empty(), "{old}");
+            // The Buck lease keeps the 0.2.0 threshold: full values.
+            kpm.tick(&sys, &buck(LEASE), true, 20.0);
+            assert_eq!(calls(&sys), [LEASE_LINE, STATUS, INFO], "{old}");
+        }
+
+        // Unknown until the version query answers.
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, Some("3"));
+        reply(&sys, VERSION_LINE, None);
+        let mut kpm = Client::default();
+        kpm.tick(&sys, &plan, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS]);
+        assert_eq!(kpm.report(&plan, true, 0.0).qc3b.reason, QC3B_OUTDATED);
+        safe_exit(&sys);
+        reply(&sys, INFO, Some(&info_word(1, 0, 0, 0)));
+        kpm.tick(&sys, &plan, true, 5.0);
+        assert_eq!(calls(&sys), [VERSION_LINE, QC3B_LINE, STATUS, INFO]);
+        let report = kpm.report(&plan, true, 5.0);
+        assert_eq!((report.version, report.qc3b.reason.as_str()), (Some(204), "未租约"));
+        assert!(kpm.leased(5.0));
+        // The 0.2.4 safe exit as the KPM reports it.
+        reply(&sys, INFO, Some(&info_word(22, 0, 0, 0)));
+        kpm.tick(&sys, &plan, true, 10.0);
+        assert_eq!(calls(&sys), [QC3B_LINE, STATUS, INFO]);
+        assert_eq!(kpm.report(&plan, true, 10.0).qc3b.reason, "已退出电荷泵，交给普通充电（本次插入不再升压）");
+    }
+
+    #[test]
     fn qc3b_lease_renews_every_four_seconds_and_turns_off_once() {
         let sys = FakeSys::default();
         reply(&sys, "kpm list", Some("ouc\n"));
         reply(&sys, STATUS, Some("3"));
         reply(&sys, INFO, Some(&info_word(4, 0, 0, 0)));
-        v2(&sys);
+        safe_exit(&sys);
         let mut kpm = Client::default();
         kpm.tick(&sys, &off("等待充电器类型稳定（20 秒）"), true, 0.0);
         assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO]);
@@ -1035,7 +1103,7 @@ mod tests {
         assert_eq!(kpm.boosted_at(), Some(1.0)); // same delta: no step
         // New settings go out at once.
         kpm.tick(&sys, &assist(Qc3b { vmax_mv: 9500, ibus_ma: 2500 }), true, 7.0);
-        assert_eq!(calls(&sys), ["kpm control ouc qc3b 8000 9500 2500 20000"]);
+        assert_eq!(calls(&sys), ["kpm control ouc qc3b 8000 9500 2500 22000"]);
 
         // Leaving eligibility: one "qc3b off" (not "off"), then fast polls
         // while the KPM steps VBUS back to its base.
@@ -1071,7 +1139,7 @@ mod tests {
             reply(&sys, STATUS, Some("3"));
             reply(&sys, QC3B_LINE, Some(missing));
             reply(&sys, INFO, Some(missing));
-            v2(&sys);
+            safe_exit(&sys);
             let mut kpm = Client::default();
             let plan = assist(ASSIST);
             kpm.tick(&sys, &plan, true, 0.0);
@@ -1100,7 +1168,7 @@ mod tests {
         reply(&sys, "kpm list", Some("ouc"));
         reply(&sys, STATUS, Some("3"));
         reply(&sys, INFO, Some("-22"));
-        v2(&sys);
+        safe_exit(&sys);
         let mut kpm = Client::default();
         kpm.tick(&sys, &off("等待充电器类型稳定（20 秒）"), true, 0.0);
         assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO]);
@@ -1132,7 +1200,7 @@ mod tests {
         reply(&sys, STATUS, Some("3"));
         reply(&sys, INFO, Some(&info_word(0, 0, 0, 0)));
         reply(&sys, QC3B_LINE, None); // ksud failed or timed out
-        v2(&sys);
+        safe_exit(&sys);
         let mut kpm = Client::default();
         let plan = assist(ASSIST);
         kpm.tick(&sys, &plan, true, 0.0);

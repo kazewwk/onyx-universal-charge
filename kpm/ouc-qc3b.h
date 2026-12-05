@@ -22,6 +22,11 @@
  *    VBUS > vmax + 200) and steps back to base ignore the 2 s interval; up
  *    steps keep it. A step in round n allows the next step in round n + 2 at
  *    the earliest, so the round in between always measures the last step.
+ *  - Steps never go below the session base. Not raised, a down cause has
+ *    nothing to step and reports the hold of the same limit, no step: cur >
+ *    vmax or VBUS > vmax + 200 -> 14, IBUS -> 15, power -> 16, IBAT -> 17,
+ *    VBAT -> 18 (e.g. a stock record above the lease vmax reads 14, not 12).
+ *    Raised, it steps down as reason 9 / 10 / 12.
  *  - An up step targets min(cur + 200, vmax) and needs at least 100 mV of
  *    room (else reason 14), so an off-grid stock record (2 VBAT + delta_volt,
  *    e.g. 8820) still reaches vmax exactly. Every up check uses that target;
@@ -460,7 +465,7 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
 {
     int vmax = ouc_qc3b_vmax(l);
     int cur = o->cur_mv;
-    int good, raised, down = OUC_QC3B_R_NONE;
+    int good, raised, down = OUC_QC3B_R_NONE, hold = OUC_QC3B_R_NONE;
 
     p->target_mv = 0;
     p->record_mv = 0;
@@ -495,29 +500,39 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
         }
     }
 
+    /* The down cause, and the hold it reports when not raised (nothing to step down). */
     raised = s->base_mv && cur > s->base_mv;
-    if (cur > vmax) /* lowered lease vmax; needs no readings */
+    if (cur > vmax) { /* lowered lease vmax, or a stock record above it; needs no readings */
         down = s->base_mv > vmax ? OUC_QC3B_R_RETURN : OUC_QC3B_R_DOWN_BUS;
-    else if (good && r->vbus_mv > vmax + OUC_QC3B_VBUS_OVER_MV)
+        hold = OUC_QC3B_R_HOLD_VMAX;
+    } else if (good && r->vbus_mv > vmax + OUC_QC3B_VBUS_OVER_MV) {
         down = OUC_QC3B_R_DOWN_BUS;
-    else if (good && l->active &&
-             (r->ibus_ma > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_DOWN_HYS_MA ||
-              (long long)r->vbus_mv * r->ibus_ma > ouc_qc3b_pmax_uw(l)))
+        hold = OUC_QC3B_R_HOLD_VMAX;
+    } else if (good && l->active && r->ibus_ma > ouc_qc3b_ibus_cap(l) + OUC_QC3B_IBUS_DOWN_HYS_MA) {
         down = OUC_QC3B_R_DOWN_BUS;
-    else if (good && l->active &&
-             (r->ibat_ma > ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma) ||
-              r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_VBAT_DOWN_MARGIN_MV))
+        hold = OUC_QC3B_R_HOLD_IBUS;
+    } else if (good && l->active && (long long)r->vbus_mv * r->ibus_ma > ouc_qc3b_pmax_uw(l)) {
+        down = OUC_QC3B_R_DOWN_BUS;
+        hold = OUC_QC3B_R_HOLD_POWER;
+    } else if (good && l->active && r->ibat_ma > ouc_qc3b_ibat_cap(r->ibat_vote_ma, o->temp_max_cur_ma)) {
         down = OUC_QC3B_R_DOWN_BATT;
-    else if (!l->active || (!good && raised && s->read_fails >= OUC_QC3B_READ_FAILS_RETURN))
-        down = OUC_QC3B_R_RETURN;
+        hold = OUC_QC3B_R_HOLD_IBAT;
+    } else if (good && l->active && r->vbat_mv >= o->fv_mv - o->delta_fv_mv - OUC_QC3B_VBAT_DOWN_MARGIN_MV) {
+        down = OUC_QC3B_R_DOWN_BATT;
+        hold = OUC_QC3B_R_HOLD_VBAT;
+    } else if (!l->active || (!good && raised && s->read_fails >= OUC_QC3B_READ_FAILS_RETURN)) {
+        down = hold = OUC_QC3B_R_RETURN; /* only reached when raised: the gate stops an unleased base */
+    }
     if (down) {
-        p->reason = down;
-        if (raised) {
-            if (ouc_qc3b_gap_ok(s))
-                p->target_mv = ouc_qc3b_max(cur - OUC_QC3B_STEP_MV, s->base_mv);
-            else
-                p->reason = OUC_QC3B_R_INTERVAL;
+        if (!raised) {
+            p->reason = hold;
+            return;
         }
+        p->reason = down;
+        if (ouc_qc3b_gap_ok(s))
+            p->target_mv = ouc_qc3b_max(cur - OUC_QC3B_STEP_MV, s->base_mv);
+        else
+            p->reason = OUC_QC3B_R_INTERVAL;
         return;
     }
     if (!good) {
@@ -526,27 +541,23 @@ static inline void ouc_qc3b_decide(struct ouc_qc3b_session *s, const struct ouc_
     }
 
     /* Leased, nothing over a limit: one step up if every limit has room for its effect. */
-    {
-        int hold;
-
-        if (s->gain_ma < OUC_QC3B_GAIN_MIN_MA || s->gain_ma > OUC_QC3B_GAIN_MAX_MA)
-            s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
-        hold = ouc_qc3b_hold(s, o, l, r, cur, vmax);
-        if (hold) {
-            p->reason = hold;
-            return;
-        }
-        if (ouc_qc3b_abs(r->vbus_mv - cur) >= OUC_QC3B_VBUS_MATCH_MV) {
-            p->reason = OUC_QC3B_R_VBUS_MISMATCH;
-            return;
-        }
-        if (!ouc_qc3b_gap_ok(s) || !ouc_qc3b_elapsed(o->now_ns, s->last_step_ns, OUC_QC3B_INTERVAL_MS)) {
-            p->reason = OUC_QC3B_R_INTERVAL;
-            return;
-        }
-        p->reason = OUC_QC3B_R_UP;
-        p->target_mv = ouc_qc3b_up_target(cur, vmax); /* nonzero: ouc_qc3b_hold() passed */
+    if (s->gain_ma < OUC_QC3B_GAIN_MIN_MA || s->gain_ma > OUC_QC3B_GAIN_MAX_MA)
+        s->gain_ma = OUC_QC3B_GAIN_INIT_MA;
+    hold = ouc_qc3b_hold(s, o, l, r, cur, vmax);
+    if (hold) {
+        p->reason = hold;
+        return;
     }
+    if (ouc_qc3b_abs(r->vbus_mv - cur) >= OUC_QC3B_VBUS_MATCH_MV) {
+        p->reason = OUC_QC3B_R_VBUS_MISMATCH;
+        return;
+    }
+    if (!ouc_qc3b_gap_ok(s) || !ouc_qc3b_elapsed(o->now_ns, s->last_step_ns, OUC_QC3B_INTERVAL_MS)) {
+        p->reason = OUC_QC3B_R_INTERVAL;
+        return;
+    }
+    p->reason = OUC_QC3B_R_UP;
+    p->target_mv = ouc_qc3b_up_target(cur, vmax); /* nonzero: ouc_qc3b_hold() passed */
 }
 
 /* Last check before writing a rolled-back record: 5000..9500, at most one step above cur. */

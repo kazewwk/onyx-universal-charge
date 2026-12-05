@@ -26,7 +26,7 @@
     game_apps: ["com.miHoYo.Yuanshen", "com.tencent.tmgp.sgame", "com.tencent.ig"],
     cooler: "auto",
     bypass: { enabled: false, only_game: true, soc_min: 20 },
-    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 3000, pd_chg_ma: 4000, qc2_in_ma: 1800, qc2_chg_ma: 4000, qc3_in_ma: 2000, qc3b: false, qc3b_vmax_mv: 9500, qc3b_ibus_ma: 2300 },
+    boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 3000, pd_chg_ma: 4000, qc2_in_ma: 1800, qc2_chg_ma: 4000, qc3_in_ma: 2000, qc3b: false, qc3b_vmax_mv: 9500, qc3b_ibus_ma: 2500 },
   };
   const config = JSON.parse(JSON.stringify(DEFAULTS));
   const QC3B = /[?&]qc3b(&|$)/.test(location.search);
@@ -188,7 +188,7 @@
       bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
       guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
       overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
-      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: KPMNULL ? null : true, version: 200, outdated: KPMOLD, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
+      kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: KPMNULL ? null : true, version: 204, outdated: KPMOLD, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
         qc3b: QC3B && config.boost.qc3b ? { lease: true, active: true, delta_mv: KPMNULL ? null : 600, vbus_mv: KPMNULL ? null : 9080, ibus_ma: KPMNULL ? null : 2280, reason: "充电器电流已到上限" } : { lease: false, active: false, delta_mv: 0, vbus_mv: 0, ibus_ma: 0, reason: QC3B ? "QC3 B 类升压已关闭" : "非 QC3 B 类充电器" } },
       events_seq: s.seq,
     };

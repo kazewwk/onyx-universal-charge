@@ -474,7 +474,7 @@ const BOOST_FIELDS = [
 ];
 
 const QC3B_FIELDS = [
-  { k: "qc3b_ibus_ma", label: "充电器电流上限", hint: "充电器一侧的电流（电池侧约为两倍）。超过充电器额定会塌压，自动停止升压；不确定时保持 2.3 A。" },
+  { k: "qc3b_ibus_ma", label: "充电器电流上限", hint: "充电器一侧的电流（电池侧约为两倍）。超过充电器额定会塌压，自动停止升压；不确定时保持 2.5 A（原厂上限）。" },
 ];
 
 function slider(path, def) {

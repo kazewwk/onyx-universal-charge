@@ -43,7 +43,7 @@ const PIPE_GRACE: Duration = Duration::from_millis(200);
 const LEASE_CAPS: [u32; 6] = [7, 3000, 4000, 2000, 4000, 2000];
 const LEASE_MIN_MA: u32 = 500;
 // QC3 class B assist (docs/13 §2.3): the only VBUS tiers and IBUS range oucd
-// sends. TTL (8000 ms) and the power cap (20000 mW) are fixed.
+// sends. TTL (8000 ms) and the power cap (22000 mW) are fixed.
 const QC3B_VMAX_MV: [u32; 3] = [8500, 9000, 9500];
 const QC3B_IBUS_MA: [u32; 2] = [1000, 2500];
 
@@ -157,11 +157,11 @@ fn allowed_lease(command: &str) -> bool {
     })
 }
 
-// "qc3b 8000 <vmax_mv> <ibus_ma> 20000" as one argv word.
+// "qc3b 8000 <vmax_mv> <ibus_ma> 22000" as one argv word.
 fn allowed_qc3b(command: &str) -> bool {
     let words: Vec<_> = command.split(' ').collect();
     match words.as_slice() {
-        ["qc3b", "8000", vmax, ibus, "20000"] => {
+        ["qc3b", "8000", vmax, ibus, "22000"] => {
             decimal(vmax).is_some_and(|mv| QC3B_VMAX_MV.contains(&mv))
                 && decimal(ibus).is_some_and(|ma| (QC3B_IBUS_MA[0]..=QC3B_IBUS_MA[1]).contains(&ma))
         }

@@ -180,7 +180,7 @@ fn run_loop(sys: &RealSys, events: &mut EventLog, leases: &mut kpm::Client) -> i
         // The lease raises the Buck defaults; the votes above only lower them.
         // On QC3 class B the KPM assists VBUS instead (a separate lease).
         let plan = eligibility.decide(&boost::Input {
-            disabled, charger, batt_c: raw[SensorId::Batt as usize], state: output.state,
+            disabled, charger, batt_c: raw[SensorId::Batt as usize], soc: battery.soc, state: output.state,
             leased: leases.leased(now), boosted_at: leases.boosted_at(),
         }, &cfg, now);
         if let Some(trip) = eligibility.take_trip_event() {

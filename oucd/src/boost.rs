@@ -4,6 +4,8 @@
 // plain PD, QC2 and QC3 class A; the thermal votes still only lower them.
 // QC3 class B runs on the charge pump instead: there the KPM assists the
 // stock VBUS regulation (docs/13 §2.2, §3), a separate decision and lease.
+// Once the KPM's safe exit has moved it to the Buck for the rest of the
+// plug-in, it takes the QC3 Buck lease.
 use serde::Serialize;
 
 use crate::charger::{Charger, Path, Proto};
@@ -55,6 +57,14 @@ pub const QC3B_PMAX_MW: u32 = 22000;
 // stock finishes the charge.
 const QC3B_SOC_MIN: i32 = 20;
 const QC3B_SOC_MAX: i32 = 85;
+// After the KPM 0.2.4 safe exit (reason 22) stock charges a QC3 B plug-in
+// through the Buck until unplug, with in_hvdcp3 as the input limit: the field
+// the QC3 lease raises. Only then may it take that lease, with the pump idle
+// and VBUS at most 9.7 V. Never before the exit: during stock's own QC3 B
+// detection the plug runs on the Buck at up to 12.7 V.
+const QC3B_BUCK_VBUS_MV: i64 = 9700;
+const QC3B_EXITED: &str = "已退出电荷泵，交给普通充电（本次插入不再升压）";
+const QC3B_ON_CP: &str = "QC3 B 类走电荷泵，由 QC3 B 类升压处理";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Values {
@@ -80,6 +90,9 @@ impl From<&config::Boost> for Values {
 pub struct Lease {
     pub mask: u32,
     pub values: Values,
+    // A QC3 B plug-in on the Buck after the safe exit: the QC3 command, its
+    // own label.
+    pub qc3b: bool,
 }
 
 impl Lease {
@@ -88,6 +101,7 @@ impl Lease {
         match self.mask {
             PD => format!("已提升 PD 固定档：输入 {} mA，充电 {} mA", v.pd_in, v.pd_chg),
             QC2 => format!("已提升 QC2：输入 {} mA，充电 {} mA", v.qc2_in, v.qc2_chg),
+            _ if self.qc3b => format!("QC3 B 已退出电荷泵，按 QC3 普通充电提升：输入 {} mA", v.qc3_in),
             _ => format!("已提升 QC3 A 类：输入 {} mA", v.qc3_in),
         }
     }
@@ -125,6 +139,9 @@ pub enum Assist {
 pub struct Plan {
     pub lease: Decision,
     pub qc3b: Assist,
+    // This QC3 B plug-in has left the charge pump (latched until unplug or a
+    // type change).
+    pub exited: bool,
 }
 
 pub struct Input {
@@ -139,6 +156,8 @@ pub struct Input {
     pub leased: bool,
     // When a lease last started or the QC3 B assist last stepped VBUS.
     pub boosted_at: Option<f64>,
+    // When the latest qc3b-info poll reported the safe exit (reason 22).
+    pub qc3b_exit_at: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +193,8 @@ pub struct Boost {
     pending: Option<Pending>,
     trips: Vec<Trip>,
     trip_event: Option<String>,
+    // When this QC3 B plug-in was seen to have left the charge pump.
+    exited_at: Option<f64>,
 }
 
 fn remaining(seconds: f64) -> u32 {
@@ -207,7 +228,15 @@ impl Boost {
                 Ok(qc3b) => Assist::On(qc3b),
                 Err(reason) => Assist::Off(reason),
             },
+            exited: self.exited_at.is_some(),
         }
+    }
+
+    // Where the current flows. `charger.path` follows the protocol; a QC3 B
+    // plug-in that has left the pump charges through the Buck once the pump
+    // reads 0.
+    fn path(&self, charger: &Charger) -> Path {
+        if self.exited_at.is_some() && charger.pump_ma == Some(0) { Path::Buck } else { charger.path }
     }
 
     fn track(&mut self, input: &Input, now: f64) {
@@ -239,6 +268,13 @@ impl Boost {
         if self.proto != Some(charger.proto) {
             self.proto = Some(charger.proto);
             self.since = now;
+            self.exited_at = None;
+        }
+        // Only a report polled since this type showed up: one left over from
+        // before the plug-in or a type change does not count.
+        let exit_seen = input.qc3b_exit_at.is_some_and(|at| at >= self.since);
+        if charger.proto == Proto::Qc3b && exit_seen && self.exited_at.is_none() {
+            self.exited_at = Some(now);
         }
         self.xiaomi |= charger.xiaomi;
         match input.batt_c {
@@ -255,7 +291,7 @@ impl Boost {
             }
             _ => self.warm_since = None,
         }
-        let floor = collapse_mv(charger.path);
+        let floor = collapse_mv(self.path(charger));
         let low = charger.vbus_mv.is_some_and(|mv| mv < floor);
         let spaced = self.collapses.last().map_or(true, |last| now - last >= COLLAPSE_SPACING_S);
         if self.cooldown.is_none() && input.leased && low && spaced {
@@ -311,8 +347,9 @@ impl Boost {
     }
 
     // Both decisions, once the protocol qualifies: battery temperature,
-    // VBUS, the protocol's own switch, the controller state, type stability.
-    fn ready(&self, input: &Input, now: f64, switched_off: Option<&str>, need: f64) -> Result<(), String> {
+    // VBUS, the protocol's own switch, the controller state, `need` seconds
+    // of type stability (from `since`).
+    fn ready(&self, input: &Input, now: f64, switched_off: Option<&str>, since: f64, need: f64) -> Result<(), String> {
         let Some(batt) = input.batt_c else { return Err("电池温度不可读".into()) };
         if self.cold {
             return Err(match self.warm_since {
@@ -329,7 +366,7 @@ impl Boost {
         if let Some(reason) = held_by(input.state) {
             return Err(reason.into());
         }
-        let stable = now - self.since;
+        let stable = now - since;
         if stable < need {
             return Err(format!("等待充电器类型稳定（{} 秒）", remaining(need - stable)));
         }
@@ -349,14 +386,23 @@ impl Boost {
             Proto::Pd => (PD, cfg.boost.pd, PD_STABLE_S),
             Proto::Qc2 => (QC2, cfg.boost.qc2, QC_STABLE_S),
             Proto::Qc3a => (QC3, cfg.boost.qc3, QC_STABLE_S),
-            Proto::Qc3b => return Err("QC3 B 类走电荷泵，由 QC3 B 类升压处理".into()),
+            Proto::Qc3b if self.buck_after_exit(charger) => (QC3, cfg.boost.qc3, QC_STABLE_S),
+            Proto::Qc3b => return Err(QC3B_ON_CP.into()),
             other => return Err(format!("{}：原厂策略", other.label())),
         };
         if mask == PD && !charger.auth_readable {
             return Err("PD 认证状态不可读".into());
         }
-        self.ready(input, now, (!enabled).then_some("该协议的优化已关闭"), need)?;
-        Ok(Lease { mask, values: Values::from(&cfg.boost) })
+        // After the exit the wait counts from the exit.
+        let since = self.exited_at.unwrap_or(self.since);
+        self.ready(input, now, (!enabled).then_some("该协议的优化已关闭"), since, need)?;
+        Ok(Lease { mask, values: Values::from(&cfg.boost), qc3b: charger.proto == Proto::Qc3b })
+    }
+
+    // A QC3 B plug-in after the safe exit, on the Buck at most 9.7 V.
+    fn buck_after_exit(&self, charger: &Charger) -> bool {
+        self.exited_at.is_some() && self.path(charger) == Path::Buck
+            && charger.vbus_mv.is_some_and(|mv| mv <= QC3B_BUCK_VBUS_MV)
     }
 
     // QC3 class B on the charge pump (docs/13 §3).
@@ -365,6 +411,10 @@ impl Boost {
         let charger = &input.charger;
         if charger.proto != Proto::Qc3b {
             return Err("当前充电器不是 QC3 B 类".into());
+        }
+        // Stock does not reopen the pump until unplug.
+        if self.exited_at.is_some() {
+            return Err(QC3B_EXITED.into());
         }
         if charger.path != Path::Cp {
             return Err("QC3 B 类未走电荷泵通路".into());
@@ -378,7 +428,7 @@ impl Boost {
             Some(soc) if soc >= QC3B_SOC_MAX => return Err(format!("电量已到 {QC3B_SOC_MAX} %：交给原厂充满")),
             Some(_) => {}
         }
-        self.ready(input, now, (!cfg.boost.qc3b).then_some("QC3 B 类升压已关闭"), QC_STABLE_S)?;
+        self.ready(input, now, (!cfg.boost.qc3b).then_some("QC3 B 类升压已关闭"), self.since, QC_STABLE_S)?;
         Ok(Qc3b::from(&cfg.boost))
     }
 }
@@ -401,7 +451,7 @@ mod tests {
                 boost: Boost::default(),
                 input: Input {
                     disabled: false, charger: Charger::default(), batt_c: Some(30.0), soc: Some(50),
-                    state: State::Regulating, leased: false, boosted_at: None,
+                    state: State::Regulating, leased: false, boosted_at: None, qc3b_exit_at: None,
                 },
                 // The QC3 B assist is off by default; these tests cover it switched on.
                 cfg: Config::default().set(&["boost.enabled=1", "boost.qc3b=1"]).unwrap(),
@@ -418,9 +468,19 @@ mod tests {
             c.path = proto.path();
             c.vbus_mv = c.online.then_some(9000);
             c.auth_readable = proto == Proto::Pd;
+            // The pump runs on the charge pump protocols.
+            c.pump_ma = (c.path == Path::Cp).then_some(1500);
             if !c.online {
                 c.xiaomi = false;
             }
+        }
+
+        // The KPM poll at `at` reported the safe exit: the pump idle, the
+        // Buck at 9.25 V.
+        fn exit(&mut self, at: f64) {
+            self.input.qc3b_exit_at = Some(at);
+            self.input.charger.pump_ma = Some(0);
+            self.input.charger.vbus_mv = Some(9250);
         }
 
         fn at(&mut self, now: f64) -> Plan {
@@ -732,6 +792,96 @@ mod tests {
         p.expect(1044.0, QC2, "");
         p.input.soc = None;
         p.expect(1045.0, QC2, "");
+    }
+
+    #[test]
+    fn qc3b_gets_no_buck_lease_before_the_safe_exit() {
+        // Stock's own QC3 B detection: the Buck at up to 12.7 V, the pump idle.
+        let mut p = Plug::new(Proto::Qc3b);
+        p.input.charger.pump_ma = Some(0);
+        p.input.charger.vbus_mv = Some(12700);
+        assert!(!p.expect(1000.0, 0, QC3B_ON_CP).exited);
+        p.input.charger.vbus_mv = Some(9250);
+        for t in [1020.0, 1100.0] {
+            assert!(!p.expect(t, 0, QC3B_ON_CP).exited);
+        }
+        // A reason 22 polled before this plug-in does not count.
+        p.input.qc3b_exit_at = Some(999.0);
+        assert!(!p.expect(1101.0, 0, QC3B_ON_CP).exited);
+    }
+
+    #[test]
+    fn qc3b_after_the_safe_exit_takes_the_qc3_buck_lease() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        let plan = p.expect_assist(1020.0, Some(ASSIST), "");
+        assert_eq!(plan.lease, Decision::Off(QC3B_ON_CP.into()));
+        p.exit(1030.0);
+        // The wait counts from the exit; the assist ends.
+        let plan = p.expect(1031.0, 0, "等待充电器类型稳定（20 秒）");
+        assert!(plan.exited);
+        assert_eq!(plan.qc3b, Assist::Off(QC3B_EXITED.into()));
+        let held = lease(p.expect(1051.0, QC3, ""));
+        assert_eq!((held.values.qc3_in, held.qc3b), (2000, true));
+        assert_eq!(held.reason(), "QC3 B 已退出电荷泵，按 QC3 普通充电提升：输入 2000 mA");
+        // VBUS above 9.7 V, or the pump not reading 0: no lease.
+        p.input.charger.vbus_mv = Some(9800);
+        p.expect(1052.0, 0, QC3B_ON_CP);
+        p.input.charger.vbus_mv = Some(9700);
+        p.expect(1053.0, QC3, "");
+        for pump in [Some(800), None] {
+            p.input.charger.pump_ma = pump;
+            p.expect(1054.0, 0, QC3B_ON_CP);
+        }
+        p.input.charger.pump_ma = Some(0);
+        p.expect(1055.0, QC3, "");
+        // The QC3 switch and the usual gates apply.
+        let enabled = p.cfg.clone();
+        p.cfg = enabled.set(&["boost.qc3=0"]).unwrap();
+        p.expect(1056.0, 0, "该协议的优化已关闭");
+        p.cfg = enabled.set(&["boost.enabled=0"]).unwrap();
+        p.expect(1057.0, 0, "协议提升未开启");
+        p.cfg = enabled;
+        p.input.state = State::Guard;
+        p.expect(1058.0, 0, "硬温度保护");
+        p.input.state = State::Regulating;
+        p.expect(1059.0, QC3, "");
+        // The Buck collapse floor (7.6 V), not the pump's 6.0 V.
+        p.input.leased = true;
+        p.input.charger.vbus_mv = Some(7500);
+        for t in [1060.0, 1062.0, 1064.0] {
+            p.expect(t, QC3, "");
+        }
+        p.expect(1066.0, 0, "60 秒内 VBUS 低于 7.6 V 达 4 次，本次插入不再提升");
+    }
+
+    #[test]
+    fn the_exit_latch_ends_with_the_plug_in_or_the_type() {
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.exit(1010.0);
+        assert!(p.at(1011.0).exited);
+        p.expect(1031.0, QC3, "");
+        // A type change clears it; the old report does not count again.
+        p.plug(Proto::Qc3a);
+        assert!(!p.expect(1032.0, 0, "等待").exited);
+        p.plug(Proto::Qc3b);
+        p.exit(1010.0);
+        assert!(!p.expect(1033.0, 0, QC3B_ON_CP).exited);
+        assert!(!p.expect(1060.0, 0, QC3B_ON_CP).exited);
+        // A report polled after the change latches again.
+        p.exit(1060.0);
+        assert!(p.at(1061.0).exited);
+        // The Xiaomi rule still holds.
+        p.input.charger.xiaomi = true;
+        p.expect(1081.0, 0, "检测到小米充电器");
+        // Unplugging clears it.
+        p.plug(Proto::None);
+        assert!(!p.expect(1082.0, 0, "未连接有线充电器").exited);
+        p.plug(Proto::Qc3b);
+        p.exit(1060.0);
+        assert!(!p.expect(1084.0, 0, QC3B_ON_CP).exited);
+        assert!(!p.expect(1104.0, 0, QC3B_ON_CP).exited);
     }
 
     #[test]

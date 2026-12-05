@@ -87,13 +87,17 @@ pub struct Charger {
     // PD only: all three authentication flags read as numbers.
     #[serde(skip)]
     pub auth_readable: bool,
+    // Charge pump protocols only: cp_master IBUS (mA), None if unreadable.
+    // `path` follows the protocol; 0 here means the pump carries nothing.
+    #[serde(skip)]
+    pub pump_ma: Option<i64>,
 }
 
 impl Default for Charger {
     fn default() -> Self {
         Self {
             online: false, proto: Proto::None, label: Proto::None.label(), path: Path::None,
-            vbus_mv: None, ibus_ma: None, power_mw: None, xiaomi: false, auth_readable: false,
+            vbus_mv: None, ibus_ma: None, power_mw: None, xiaomi: false, auth_readable: false, pump_ma: None,
         }
     }
 }
@@ -133,32 +137,35 @@ impl ChargerReader {
             Proto::None
         };
         let path = proto.path();
-        let (vbus_mv, ibus_ma) = bus(sys, path);
+        let (vbus_mv, ibus_ma, pump_ma) = bus(sys, path);
         Charger {
             online, proto, label: proto.label(), path, vbus_mv, ibus_ma,
             power_mw: power(vbus_mv, ibus_ma), xiaomi: self.xiaomi_seen,
             auth_readable: proto == Proto::Pd && auth_flags().iter().all(|path| flag(sys, path).is_some()),
+            pump_ma,
         }
     }
 }
 
-// VBUS (mV) and IBUS (mA). On the charge pump path a positive cp_master
-// IBUS wins; 0 (pump idle, Buck charging) or unreadable falls back to usb.
-// A charge pump value outside a sane range counts as unreadable.
-fn bus(sys: &impl Sys, path: Path) -> (Option<i64>, Option<i64>) {
+// VBUS (mV), IBUS (mA) and, on the charge pump path, the pump's own IBUS.
+// There a positive cp_master IBUS wins; 0 (pump idle, Buck charging) or
+// unreadable falls back to usb. A charge pump value outside a sane range
+// counts as unreadable.
+fn bus(sys: &impl Sys, path: Path) -> (Option<i64>, Option<i64>, Option<i64>) {
     let vbus_mv = milli(sys, &format!("{USB}/voltage_now"));
     let ibus_ma = milli(sys, &format!("{USB}/current_now"));
     if path != Path::Cp {
-        return (vbus_mv, ibus_ma);
+        return (vbus_mv, ibus_ma, None);
     }
     let pump = |file: &str, sane: RangeInclusive<i64>| read_num::<i64>(sys, file).filter(|value| sane.contains(value));
-    let ibus_ma = match (pump(CP_IBUS, 0..=12_000), ibus_ma) {
+    let pump_ma = pump(CP_IBUS, 0..=12_000);
+    let ibus_ma = match (pump_ma, ibus_ma) {
         (Some(ma), _) if ma > 0 => Some(ma),
         (pump_ma, None) => pump_ma,
         (_, usb_ma) => usb_ma,
     };
     let vbus_mv = if vbus_mv.is_some_and(|mv| mv > 0) { vbus_mv } else { pump(CP_VBUS, 2_000..=25_000).or(vbus_mv) };
-    (vbus_mv, ibus_ma)
+    (vbus_mv, ibus_ma, pump_ma)
 }
 
 fn auth_flags() -> [String; 3] {
@@ -248,6 +255,7 @@ mod tests {
         sys.put(&format!("{QCOM}/real_type"), "HVDCP_3_B");
         let qc3b = reader.read(&sys);
         assert_eq!((qc3b.path, qc3b.vbus_mv, qc3b.ibus_ma, qc3b.power_mw), (Path::Cp, Some(8800), Some(1700), Some(14960)));
+        assert_eq!(qc3b.pump_ma, Some(1700));
         sys.put(&format!("{AUTH}/adapter_svid"), "0x2717");
         sys.put(&format!("{QCOM}/real_type"), "PD_PPS");
         sys.put(CP_IBUS, "270");
@@ -257,7 +265,10 @@ mod tests {
         sys.put(&ibus, "450000");
         for pump in ["", "x", "-5", "1700000", "0"] {
             sys.put(CP_IBUS, pump);
-            assert_eq!(reader.read(&sys).ibus_ma, Some(450), "{pump:?}");
+            let charger = reader.read(&sys);
+            assert_eq!(charger.ibus_ma, Some(450), "{pump:?}");
+            // The pump's own reading: 0 only when it says so.
+            assert_eq!(charger.pump_ma, (pump == "0").then_some(0), "{pump:?}");
         }
         sys.put(&ibus, "0");
         assert_eq!(reader.read(&sys).ibus_ma, Some(0));
@@ -282,5 +293,6 @@ mod tests {
         sys.put(&ibus, "0");
         let buck = reader.read(&sys);
         assert_eq!((buck.path, buck.vbus_mv, buck.ibus_ma, buck.power_mw), (Path::Buck, Some(9000), Some(0), Some(0)));
+        assert_eq!(buck.pump_ma, None);
     }
 }

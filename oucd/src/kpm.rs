@@ -36,6 +36,9 @@ const KPM_V2: u32 = 200;
 // gets no qc3b lease; the Buck lease keeps the KPM_V2 threshold.
 const KPM_SAFE_EXIT: u32 = 204;
 const QC3B_OUTDATED: &str = "内核补丁版本过旧（需 0.2.4 以上），QC3 B 升压不可用";
+// qc3b-info reason code of the safe exit (KPM 0.2.4): stock left the pump
+// and stays on the Buck until unplug.
+const QC3B_EXIT_CODE: u32 = 22;
 // What an older KPM accepts (its caps; the v0.3 config limits).
 const OLD_CAPS: Values = Values { pd_in: 2000, pd_chg: 3600, qc2_in: 1600, qc2_chg: 3600, qc3_in: 2000 };
 const ST_SIG_OK: u32 = 1 << 0;
@@ -280,6 +283,8 @@ pub struct Client {
     // goes out again until a KPM is listed or loaded anew.
     qc3b_unsupported: bool,
     info: Option<Info>,
+    // When `info` was polled.
+    info_at: f64,
     // When a lease last started or the assist last stepped VBUS.
     boosted_at: Option<f64>,
 }
@@ -471,6 +476,7 @@ impl Client {
                                 self.boosted_at = Some(now);
                             }
                             self.info = Some(info);
+                            self.info_at = now;
                         }
                         Ok(None) => {
                             self.qc3b_unsupported = true;
@@ -523,6 +529,14 @@ impl Client {
         self.loaded
     }
 
+    // When the latest qc3b-info poll reported the safe exit, for the
+    // per-plug-in latch (boost::Input::qc3b_exit_at).
+    pub fn qc3b_exit_at(&self) -> Option<f64> {
+        let exited = self.loaded == Some(true) && self.safe_exit()
+            && self.info.is_some_and(|info| info.code() == QC3B_EXIT_CODE);
+        exited.then_some(self.info_at)
+    }
+
     pub fn report(&self, plan: &Plan, enabled: bool, now: f64) -> Kpm {
         let lease = self.active(now);
         let loaded = self.loaded == Some(true);
@@ -548,11 +562,11 @@ impl Client {
             loaded, sig_ok: word.map(Word::sig_ok), hooked: word.map(Word::hooked), enabled,
             lease: lease.is_some(), values: lease.map(|lease| lease.values), reason,
             version: self.version.flatten().filter(|_| loaded), outdated,
-            qc3b: self.qc3b_report(&plan.qc3b, word, absent),
+            qc3b: self.qc3b_report(&plan.qc3b, plan.exited, word, absent),
         }
     }
 
-    fn qc3b_report(&self, assist: &Assist, word: Option<Word>, absent: &str) -> Qc3bStatus {
+    fn qc3b_report(&self, assist: &Assist, exited: bool, word: Option<Word>, absent: &str) -> Qc3bStatus {
         // Code 0: the KPM has decided nothing yet, so the numbers mean nothing.
         let info = self.info.filter(|info| word.is_some() && info.code() != 0);
         let reason = match assist {
@@ -566,7 +580,7 @@ impl Client {
         Qc3bStatus {
             lease: word.is_some_and(Word::qc3b_lease), active: word.is_some_and(Word::qc3b_active),
             delta_mv: info.map(Info::delta_mv), vbus_mv: info.map(Info::vbus_mv), ibus_ma: info.map(Info::ibus_ma),
-            reason,
+            reason, exited,
         }
     }
 }
@@ -578,7 +592,7 @@ mod tests {
     use crate::sys::FakeSys;
 
     const FULL: Values = Values { pd_in: 3000, pd_chg: 4000, qc2_in: 1800, qc2_chg: 4000, qc3_in: 2000 };
-    const LEASE: Lease = Lease { mask: PD, values: FULL };
+    const LEASE: Lease = Lease { mask: PD, values: FULL, qc3b: false };
     const LEASE_LINE: &str = "kpm control ouc lease 8000 1 3000 4000 1800 4000 2000";
     const CAPPED_LINE: &str = "kpm control ouc lease 8000 1 2000 3600 1600 3600 2000";
     const ASSIST: Qc3b = Qc3b { vmax_mv: 9000, ibus_ma: 2300 };
@@ -608,15 +622,15 @@ mod tests {
     }
 
     fn off(reason: &str) -> Plan {
-        Plan { lease: Decision::Off(reason.into()), qc3b: Assist::Off(reason.into()) }
+        Plan { lease: Decision::Off(reason.into()), qc3b: Assist::Off(reason.into()), exited: false }
     }
 
     fn buck(lease: Lease) -> Plan {
-        Plan { lease: Decision::Lease(lease), qc3b: Assist::Off("当前充电器不是 QC3 B 类".into()) }
+        Plan { lease: Decision::Lease(lease), qc3b: Assist::Off("当前充电器不是 QC3 B 类".into()), exited: false }
     }
 
     fn assist(qc3b: Qc3b) -> Plan {
-        Plan { lease: Decision::Off("QC3 B 类走电荷泵，由 QC3 B 类升压处理".into()), qc3b: Assist::On(qc3b) }
+        Plan { lease: Decision::Off("QC3 B 类走电荷泵，由 QC3 B 类升压处理".into()), qc3b: Assist::On(qc3b), exited: false }
     }
 
     fn info_word(code: u32, ibus: u32, vbus: u32, delta: u32) -> String {
@@ -627,7 +641,7 @@ mod tests {
     fn commands_match_the_kpm_format_and_the_allowlist() {
         assert_eq!(format!("kpm control ouc {}", lease_command(&LEASE)), LEASE_LINE);
         assert_eq!(format!("kpm control ouc {}", lease_command(&capped(LEASE))), CAPPED_LINE);
-        let small = Lease { mask: QC3, values: Values { pd_in: 500, pd_chg: 500, qc2_in: 500, qc2_chg: 500, qc3_in: 1800 } };
+        let small = Lease { mask: QC3, values: Values { pd_in: 500, pd_chg: 500, qc2_in: 500, qc2_chg: 500, qc3_in: 1800 }, qc3b: false };
         assert_eq!(lease_command(&small), "lease 8000 4 500 500 500 500 1800");
         assert_eq!(capped(small), small);
         assert_eq!(format!("kpm control ouc {}", qc3b_command(&ASSIST)), QC3B_LINE);
@@ -1069,6 +1083,54 @@ mod tests {
     }
 
     #[test]
+    fn the_safe_exit_is_reported_with_its_poll_time_and_the_qc3_lease_follows() {
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, Some("3"));
+        reply(&sys, INFO, Some(&info_word(9, 0, 0, 0)));
+        safe_exit(&sys);
+        let mut kpm = Client::default();
+        let plan = assist(ASSIST);
+        kpm.tick(&sys, &plan, true, 0.0);
+        assert_eq!(kpm.qc3b_exit_at(), None);
+        reply(&sys, INFO, Some(&info_word(22, 0, 185, 0)));
+        kpm.tick(&sys, &plan, true, 5.0);
+        assert_eq!(kpm.qc3b_exit_at(), Some(5.0));
+        calls(&sys);
+        // boost latched the exit: the QC3 Buck lease, the assist released.
+        let exited = Plan {
+            lease: Decision::Lease(Lease { mask: QC3, values: FULL, qc3b: true }),
+            qc3b: Assist::Off("已退出电荷泵，交给普通充电（本次插入不再升压）".into()),
+            exited: true,
+        };
+        kpm.tick(&sys, &exited, true, 6.0);
+        assert_eq!(calls(&sys), [
+            "kpm control ouc lease 8000 4 3000 4000 1800 4000 2000", "kpm control ouc qc3b off", STATUS, INFO,
+        ]);
+        let report = kpm.report(&exited, true, 6.0);
+        assert!(report.lease && report.qc3b.exited && !report.qc3b.lease);
+        assert_eq!(report.reason, "QC3 B 已退出电荷泵，按 QC3 普通充电提升：输入 2000 mA");
+        assert_eq!(report.qc3b.reason, "已退出电荷泵，交给普通充电（本次插入不再升压）");
+        assert_eq!(kpm.qc3b_exit_at(), Some(6.0));
+        assert!(!kpm.report(&plan, true, 6.0).qc3b.exited);
+        // A failed status poll drops the report.
+        reply(&sys, STATUS, None);
+        kpm.tick(&sys, &exited, true, 11.0);
+        assert_eq!(kpm.qc3b_exit_at(), None);
+
+        // Code 22 means the safe exit only from a 0.2.4 KPM.
+        let sys = FakeSys::default();
+        reply(&sys, "kpm list", Some("ouc"));
+        reply(&sys, STATUS, Some("3"));
+        reply(&sys, INFO, Some(&info_word(22, 0, 0, 0)));
+        reply(&sys, VERSION_LINE, Some("203"));
+        let mut kpm = Client::default();
+        kpm.tick(&sys, &plan, true, 0.0);
+        assert_eq!(calls(&sys), ["kpm list", VERSION_LINE, OFF, STATUS, INFO]);
+        assert_eq!(kpm.qc3b_exit_at(), None);
+    }
+
+    #[test]
     fn qc3b_lease_renews_every_four_seconds_and_turns_off_once() {
         let sys = FakeSys::default();
         reply(&sys, "kpm list", Some("ouc\n"));
@@ -1090,7 +1152,7 @@ mod tests {
         assert_eq!(report.reason, "QC3 B 类走电荷泵，由 QC3 B 类升压处理");
         assert_eq!(report.qc3b, Qc3bStatus {
             lease: true, active: true, delta_mv: Some(600), vbus_mv: Some(8500), ibus_ma: Some(2300),
-            reason: "升压中".into(),
+            reason: "升压中".into(), exited: false,
         });
         // The assist lease counts for the VBUS collapse detector.
         assert!(kpm.leased(8.9) && !kpm.leased(9.0));
@@ -1118,7 +1180,7 @@ mod tests {
         let report = kpm.report(&gone, true, 8.0);
         assert_eq!(report.qc3b, Qc3bStatus {
             lease: false, active: true, delta_mv: Some(200), vbus_mv: Some(8600), ibus_ma: Some(0),
-            reason: "未连接有线充电器".into(),
+            reason: "未连接有线充电器".into(), exited: false,
         });
         assert!(!kpm.leased(8.0));
         kpm.tick(&sys, &gone, true, 12.0);

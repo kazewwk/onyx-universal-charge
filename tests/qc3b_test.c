@@ -978,8 +978,8 @@ static void test_report(void)
     EXPECT(ouc_qc3b_report(&m.s, m.now + MS(3001)) == ouc_qc3b_info(200, 0, 0, OUC_QC3B_R_UP),
            "older readings read as 0, the rest stays");
     sim_after(&m, 700);
-    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8500, 1400, OUC_QC3B_R_INTERVAL),
-           "each reading round refreshes them");
+    EXPECT(ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(200, 8500, 1400, OUC_QC3B_R_HOLD_POWER),
+           "each reading round refreshes them (gain 900: 8700 x 2300 > 19.5 W holds)");
     m.stock_delta_mv = 200;
     sim_after(&m, 700);
     EXPECT(m.readings_taken && ouc_qc3b_report(&m.s, m.now) == ouc_qc3b_info(400, 8500, 1400, OUC_QC3B_R_STOCK_STEPPED),

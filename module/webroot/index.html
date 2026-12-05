@@ -228,7 +228,7 @@
       <div id="qc3b-block" hidden>
         <div class="group-title">电荷泵通路 · QC3 B 类升压</div>
         <div class="row" style="padding:6px 0">
-          <div class="grow"><div class="title">QC3 B 类升压 <span class="chip warning">实验性</span></div><div class="desc">电量 20–85 % 时，内核补丁把充电器电压每次抬高 200 mV 来提高电流。这台机器无法把电压降回去，所以升压过的那次插入设有安全退出：电量到 85 %、电池电压接近满充、电压超限，或电流、功率持续高于上限（包括温控要求降电流时），补丁让原厂退出电荷泵，改由普通充电通路充满，拔线重插后恢复。默认关闭。</div></div>
+          <div class="grow"><div class="title">QC3 B 类升压 <span class="chip warning">实验性</span></div><div class="desc">电量 20–85 % 时，内核补丁把充电器电压每次抬高 200 mV 来提高电流。这台机器无法把电压降回去，所以升压过的那次插入设有安全退出：电量到 85 %、电池电压接近满充、电压超限，或电流、功率持续高于上限（包括温控要求降电流时），补丁让原厂退出电荷泵，改由普通充电通路充满（按 QC3 提升输入电流），拔线重插后恢复。默认关闭。</div></div>
           <label class="switch"><input type="checkbox" data-key="boost.qc3b" aria-label="QC3 B 类升压" aria-describedby="qc3b-live"><span></span></label>
         </div>
         <div class="field">

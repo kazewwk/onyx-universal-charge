@@ -36,12 +36,17 @@ const XIAOMI: &str = "检测到小米充电器：原厂策略，OUC 不介入";
 // Adapter-trip memory. Going offline while boosted (a lease in force, or
 // within 10 s of the last lease start or QC3 B step) leaves a pending trip.
 // An adapter that trips (OCP hiccup, restart) comes back by itself, so the
-// trip counts only if the charger is online again, as any type, within 6 s
-// of the last online sample; an ordinary unplug lets it lapse. A trip blocks
-// boost for the pending protocol for 10 minutes; a second within 30 minutes
-// blocks it until reboot. Unlike the rest, this survives unplugging.
+// trip counts only if the charger is online again within 6 s of the last
+// online sample; an ordinary unplug lets it lapse. What comes back decides,
+// by the first type it identifies as: SDP or CDP is a data port (a swap to
+// a PC; a restarting adapter never enumerates as one), no trip; any other
+// type is a trip for the boosted protocol; still unidentified 15 s after the
+// return, a trip as well. A trip blocks boost for the pending protocol for
+// 10 minutes from the return; a second within 30 minutes blocks it until
+// reboot. Unlike the rest, this survives unplugging.
 const TRIP_WINDOW_S: f64 = 10.0;
 const TRIP_RETURN_S: f64 = 6.0;
+const TRIP_IDENTIFY_S: f64 = 15.0;
 const TRIP_BLOCK_S: f64 = 600.0;
 const TRIP_REPEAT_S: f64 = 1800.0;
 const TRIP_BLOCKED: &str = "上次提升时充电器断开，10 分钟内不再提升";
@@ -168,11 +173,13 @@ struct Trip {
 }
 
 // Offline while boosted: a trip if the charger is back within 6 s of
-// `offline_at`, the last online sample.
+// `offline_at`, the last online sample, and does not identify as a data port.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     proto: Proto,
     offline_at: f64,
+    // Back in time, not identified yet.
+    back_at: Option<f64>,
 }
 
 // Per plug-in state, which unplugging resets, and the trip memory, which
@@ -245,8 +252,13 @@ impl Boost {
             if let Some(proto) = self.proto {
                 let recent = input.boosted_at.is_some_and(|at| at >= self.plugged_at && now - at <= TRIP_WINDOW_S);
                 if input.leased || recent {
-                    self.pending = Some(Pending { proto, offline_at: self.online_at });
+                    self.pending = Some(Pending { proto, offline_at: self.online_at, back_at: None });
                 }
+            }
+            // Back but gone again before identifying: wait for the next return.
+            if let Some(pending) = self.pending.as_mut().filter(|pending| pending.back_at.is_some()) {
+                pending.offline_at = self.online_at;
+                pending.back_at = None;
             }
             let pending = self.pending.filter(|pending| now - pending.offline_at <= TRIP_RETURN_S);
             let trips = std::mem::take(&mut self.trips);
@@ -254,11 +266,19 @@ impl Boost {
             *self = Self { pending, trips, trip_event, ..Self::default() };
             return;
         }
-        // Back within 6 s, whatever type detection reports first: the trip
-        // belongs to the protocol that was boosted.
-        if let Some(pending) = self.pending.take() {
-            if now - pending.offline_at <= TRIP_RETURN_S {
-                self.trip(pending.proto, now);
+        // Back within 6 s: the first type it identifies as decides. The trip
+        // belongs to the protocol that was boosted and counts from the return.
+        if let Some(mut pending) = self.pending.take() {
+            let back_at = pending.back_at.or((now - pending.offline_at <= TRIP_RETURN_S).then_some(now));
+            if let Some(back_at) = back_at {
+                match charger.proto {
+                    Proto::Sdp | Proto::Cdp => {}
+                    Proto::None | Proto::Unknown if now - back_at < TRIP_IDENTIFY_S => {
+                        pending.back_at = Some(back_at);
+                        self.pending = Some(pending);
+                    }
+                    _ => self.trip(pending.proto, back_at),
+                }
             }
         }
         self.online_at = now;
@@ -348,8 +368,11 @@ impl Boost {
 
     // Both decisions, once the protocol qualifies: battery temperature,
     // VBUS, the protocol's own switch, the controller state, `need` seconds
-    // of type stability (from `since`).
-    fn ready(&self, input: &Input, now: f64, switched_off: Option<&str>, since: f64, need: f64) -> Result<(), String> {
+    // of type stability, or `need` seconds since `exited_at` (the QC3 B
+    // safe exit) when given.
+    fn ready(
+        &self, input: &Input, now: f64, switched_off: Option<&str>, need: f64, exited_at: Option<f64>,
+    ) -> Result<(), String> {
         let Some(batt) = input.batt_c else { return Err("电池温度不可读".into()) };
         if self.cold {
             return Err(match self.warm_since {
@@ -366,9 +389,13 @@ impl Boost {
         if let Some(reason) = held_by(input.state) {
             return Err(reason.into());
         }
-        let stable = now - since;
+        let stable = now - exited_at.unwrap_or(self.since);
         if stable < need {
-            return Err(format!("等待充电器类型稳定（{} 秒）", remaining(need - stable)));
+            let left = remaining(need - stable);
+            return Err(match exited_at {
+                Some(_) => format!("退出电荷泵后等待 {left} 秒再提升"),
+                None => format!("等待充电器类型稳定（{left} 秒）"),
+            });
         }
         Ok(())
     }
@@ -394,8 +421,7 @@ impl Boost {
             return Err("PD 认证状态不可读".into());
         }
         // After the exit the wait counts from the exit.
-        let since = self.exited_at.unwrap_or(self.since);
-        self.ready(input, now, (!enabled).then_some("该协议的优化已关闭"), since, need)?;
+        self.ready(input, now, (!enabled).then_some("该协议的优化已关闭"), need, self.exited_at)?;
         Ok(Lease { mask, values: Values::from(&cfg.boost), qc3b: charger.proto == Proto::Qc3b })
     }
 
@@ -428,7 +454,7 @@ impl Boost {
             Some(soc) if soc >= QC3B_SOC_MAX => return Err(format!("电量已到 {QC3B_SOC_MAX} %：交给原厂充满")),
             Some(_) => {}
         }
-        self.ready(input, now, (!cfg.boost.qc3b).then_some("QC3 B 类升压已关闭"), self.since, QC_STABLE_S)?;
+        self.ready(input, now, (!cfg.boost.qc3b).then_some("QC3 B 类升压已关闭"), QC_STABLE_S, None)?;
         Ok(Qc3b::from(&cfg.boost))
     }
 }
@@ -818,9 +844,10 @@ mod tests {
         assert_eq!(plan.lease, Decision::Off(QC3B_ON_CP.into()));
         p.exit(1030.0);
         // The wait counts from the exit; the assist ends.
-        let plan = p.expect(1031.0, 0, "等待充电器类型稳定（20 秒）");
+        let plan = p.expect(1031.0, 0, "退出电荷泵后等待 20 秒再提升");
         assert!(plan.exited);
         assert_eq!(plan.qc3b, Assist::Off(QC3B_EXITED.into()));
+        p.expect(1050.0, 0, "退出电荷泵后等待 1 秒再提升");
         let held = lease(p.expect(1051.0, QC3, ""));
         assert_eq!((held.values.qc3_in, held.qc3b), (2000, true));
         assert_eq!(held.reason(), "QC3 B 已退出电荷泵，按 QC3 普通充电提升：输入 2000 mA");
@@ -1020,14 +1047,134 @@ mod tests {
         p.plug(Proto::None);
         p.at(1022.0);
         p.input.leased = false;
-        // Detection reports an unknown type first.
+        // Detection reports an unknown type first: the trip waits for the
+        // type, then counts from the return.
         p.plug(Proto::Unknown);
         p.expect(1023.0, 0, "原厂策略");
-        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC2：上次提升时充电器断开，10 分钟内不再提升"));
+        assert_eq!(p.boost.take_trip_event(), None);
         p.plug(Proto::Qc2);
         p.expect(1025.0, 0, "上次提升时充电器断开，10 分钟内不再提升");
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC2：上次提升时充电器断开，10 分钟内不再提升"));
         p.expect(1622.0, 0, "上次提升时充电器断开");
         p.expect(1623.0, QC2, "");
+        assert_eq!(p.boost.take_trip_event(), None);
+    }
+
+    #[test]
+    fn a_swap_to_a_pc_port_is_no_trip() {
+        // The field case: the QC3 lease after the safe exit, the cable moved
+        // to a PC within 6 s, unknown first, then SDP.
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.exit(1010.0);
+        p.at(1011.0);
+        p.expect(1031.0, QC3, "");
+        p.input.leased = true;
+        p.input.boosted_at = Some(1031.0);
+        p.expect(1040.0, QC3, ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(1041.0);
+        assert!(p.boost.pending.is_some());
+        p.input.leased = false;
+        p.plug(Proto::Unknown);
+        p.expect(1044.0, 0, "原厂策略");
+        assert!(p.boost.pending.is_some()); // back, not identified yet
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.plug(Proto::Sdp);
+        p.expect(1048.0, 0, "原厂策略");
+        assert!(p.boost.pending.is_none());
+        assert_eq!(p.boost.take_trip_event(), None);
+        // Back on the adapter: QC3 B is not blocked.
+        p.plug(Proto::None);
+        p.at(1100.0);
+        p.plug(Proto::Qc3b);
+        p.at(1102.0);
+        p.expect_assist(1122.0, Some(ASSIST), "");
+        // A CDP port straight away: no trip either.
+        p.input.leased = true;
+        p.expect_assist(1123.0, Some(ASSIST), ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(1124.0);
+        p.input.leased = false;
+        p.plug(Proto::Cdp);
+        p.expect(1126.0, 0, "原厂策略");
+        assert!(p.boost.pending.is_none());
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.plug(Proto::Qc3b);
+        p.at(1130.0);
+        p.expect_assist(1150.0, Some(ASSIST), "");
+        // Back after more than 6 s, even as a DCP: an ordinary replug.
+        p.input.leased = true;
+        p.expect_assist(1151.0, Some(ASSIST), ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(1152.0);
+        p.input.leased = false;
+        p.at(1157.0);
+        assert!(p.boost.pending.is_some());
+        p.plug(Proto::Dcp);
+        p.at(1158.0);
+        assert!(p.boost.pending.is_none());
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.plug(Proto::Qc3b);
+        p.at(1160.0);
+        p.expect_assist(1180.0, Some(ASSIST), "");
+    }
+
+    #[test]
+    fn a_returning_adapter_trips_once_it_identifies() {
+        // Back as unknown, then a DCP while QC3 B detection runs: a trip for
+        // QC3 B, ten minutes from the return.
+        let mut p = Plug::new(Proto::Qc3b);
+        p.at(1000.0);
+        p.expect_assist(1020.0, Some(ASSIST), "");
+        p.input.leased = true;
+        p.expect_assist(1021.0, Some(ASSIST), ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(1022.0);
+        p.input.leased = false;
+        p.plug(Proto::Unknown);
+        p.at(1023.0);
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.plug(Proto::Dcp);
+        p.at(1025.0);
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC3 B 类：上次提升时充电器断开，10 分钟内不再提升"));
+        assert!(p.boost.pending.is_none());
+        p.plug(Proto::Qc3b);
+        p.expect_assist(1045.0, None, "10 分钟内不再提升");
+        p.expect_assist(1622.0, None, "10 分钟内不再提升");
+        p.expect_assist(1623.0, Some(ASSIST), "");
+        // Still unidentified 15 s after the return: a trip as well (more than
+        // 30 minutes after the first, so ten minutes again).
+        p.input.leased = true;
+        p.expect_assist(3000.0, Some(ASSIST), ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(3001.0);
+        p.input.leased = false;
+        p.plug(Proto::Unknown);
+        p.at(3002.0);
+        p.at(3016.0);
+        assert_eq!(p.boost.take_trip_event(), None);
+        p.at(3017.0);
+        assert_eq!(p.boost.take_trip_event().as_deref(), Some("QC3 B 类：上次提升时充电器断开，10 分钟内不再提升"));
+        assert!(p.boost.pending.is_none());
+        p.plug(Proto::Qc3b);
+        p.expect_assist(3037.0, None, "10 分钟内不再提升");
+        p.expect_assist(3601.0, None, "10 分钟内不再提升");
+        p.expect_assist(3602.0, Some(ASSIST), "");
+        // Back but gone again before identifying: the next return decides.
+        p.input.leased = true;
+        p.expect_assist(3700.0, Some(ASSIST), ""); // the last online sample
+        p.plug(Proto::None);
+        p.at(3701.0);
+        p.input.leased = false;
+        p.plug(Proto::Unknown);
+        p.at(3703.0);
+        p.plug(Proto::None);
+        p.at(3704.0);
+        assert!(p.boost.pending.is_some());
+        p.plug(Proto::Sdp);
+        p.at(3706.0);
+        assert!(p.boost.pending.is_none());
         assert_eq!(p.boost.take_trip_event(), None);
     }
 

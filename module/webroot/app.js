@@ -892,8 +892,10 @@ function sessionItem(x, open) {
     if (Number.isFinite(x.boost_s) && x.boost_s > 0) kv("OUC 提升", span(x.boost_s));
     const st = x.state_s && typeof x.state_s === "object" ? Object.entries(x.state_s).filter(([, s]) => s > 0).sort((p, n) => n[1] - p[1]) : [];
     if (st.length) kv("状态", st.slice(0, 4).map(([k, s]) => ((STATE[k] && STATE[k].text) || k) + " " + span(s)).join(" · "));
-    const size = Number.isFinite(x.bytes) ? bytes(x.bytes) : null;
-    kv("记录", [size, Number.isFinite(x.rows) ? x.rows + " 行" : null].filter(Boolean).join(" · ") || null);
+    // files: {csv, kmsg, bytes, rows} (index.jsonl).
+    const f = x.files && typeof x.files === "object" && !Array.isArray(x.files) ? x.files : {};
+    const size = Number.isFinite(f.bytes) ? bytes(f.bytes) : null;
+    kv("记录", [size, Number.isFinite(f.rows) ? f.rows + " 行" : null, f.kmsg ? "含内核日志" : null].filter(Boolean).join(" · ") || null);
     kv("编号", x.id);
     const ev = Array.isArray(x.events) ? x.events : [];
     if (ev.length) {

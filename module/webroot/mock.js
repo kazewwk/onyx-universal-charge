@@ -42,9 +42,9 @@
   // without the command (the card stays hidden).
   const NOSESS = /[?&]nosess(&|$)/.test(location.search);
   const now0 = Math.floor(Date.now() / 1000);
-  const sess = (o) => Object.assign({ real_types: [], events: [], incomplete: false, kmsg_dropped: false, low_space: false, qc3b: null, boost_s: 0 }, o, {
-    end_ts: o.start_ts + o.duration_s, bytes: Math.round(o.duration_s * 92 + 4000), rows: o.duration_s,
-    files: [o.id + ".csv.gz", o.id + ".kmsg.txt.gz"],
+  const sess = (o) => Object.assign({ real_types: [], events: [], incomplete: false, kmsg_dropped: false, low_space: false, qc3b: null, boost_s: 0, end: "unplug" }, o, {
+    end_ts: o.start_ts + o.duration_s,
+    files: { csv: o.id + ".csv.gz", kmsg: o.id + ".kmsg.txt.gz", bytes: Math.round(o.duration_s * 92 + 4000), rows: o.duration_s },
   });
   const SESSIONS = [
     sess({ id: "20261206-081502_qc3b", start_ts: now0 - 3 * 3600, duration_s: 3720, label: "QC3 B 类", protos: ["qc3b"], real_types: ["HVDCP3_B"],
@@ -217,7 +217,7 @@
       bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
       guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
       overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
-      log: { enabled: config.log.enabled, active: config.log.enabled, used_bytes: SESSIONS.reduce((a, x) => a + x.bytes, 0), count: SESSIONS.length, low_space: false },
+      log: { enabled: config.log.enabled, active: config.log.enabled, used_bytes: SESSIONS.reduce((a, x) => a + x.files.bytes, 0), count: SESSIONS.length, low_space: false },
       kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: KPMNULL ? null : true, version: 204, outdated: KPMOLD, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
         qc3b: QC3B && config.boost.qc3b ? { lease: true, active: true, delta_mv: KPMNULL ? null : 600, vbus_mv: KPMNULL ? null : 9080, ibus_ma: KPMNULL ? null : 2280, reason: "充电器电流已到上限" } : { lease: false, active: false, delta_mv: 0, vbus_mv: 0, ibus_ma: 0, reason: QC3B ? "QC3 B 类升压已关闭" : "非 QC3 B 类充电器" } },
       events_seq: s.seq,
@@ -281,7 +281,7 @@
         if (args[1] === "clear") { const n = SESSIONS.length; SESSIONS.length = 0; return ok({ deleted: n }); }
         const n = Math.min(200, Number(args[1]) || 20);
         return ok({
-          enabled: config.log.enabled, max_mb: config.log.max_mb, used_bytes: SESSIONS.reduce((a, x) => a + x.bytes, 0) + 61000, free_bytes: 86.4 * 1024 ** 3,
+          enabled: config.log.enabled, max_mb: config.log.max_mb, used_bytes: SESSIONS.reduce((a, x) => a + x.files.bytes, 0) + 61000, free_bytes: 86.4 * 1024 ** 3,
           count: SESSIONS.length, low_space: false, kmsg: true,
           active: config.log.enabled ? { id: "20261206-112930_mipps", start_ts: s.t - 1800, rows: 1800, label: "小米 MiPPS" } : null,
           sessions: SESSIONS.slice(0, n),

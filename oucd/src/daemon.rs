@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::actuator::{self, Actuator};
 use crate::boost::{self, Boost};
+use crate::charge_log::{self, Logger};
 use crate::charger::{self, Charger, ChargerReader, Path, Proto};
 use crate::config::{self, Config, Mode, Origin, SceneId};
 use crate::controller::{Controller, Input, Output, State, Vote};
@@ -47,10 +48,17 @@ pub fn run(sys: &RealSys) -> io::Result<()> {
 
     let mut events = EventLog::load(sys);
     let mut leases = kpm::Client::default();
-    let result = run_loop(sys, &mut events, &mut leases);
+    let mut sessions = Logger::default();
+    let result = run_loop(sys, &mut events, &mut leases, &mut sessions);
     let released = actuator::release(sys);
     // A KPM last seen loaded, or in an unknown state, gets `off`.
     let lease_off = kpm::off(sys, leases.known_loaded());
+    // Then the open charge session is sealed (gzip), without waiting for a
+    // ctl transaction to finish.
+    {
+        let _transaction = sys.operation_lock(false).ok();
+        sessions.shutdown(sys, &mut events);
+    }
     // Events still batched go out now.
     let logged = events.flush(sys);
     if STOP.load(Ordering::Relaxed) {
@@ -96,7 +104,7 @@ impl Pace {
     }
 }
 
-fn run_loop(sys: &RealSys, events: &mut EventLog, leases: &mut kpm::Client) -> io::Result<()> {
+fn run_loop(sys: &RealSys, events: &mut EventLog, leases: &mut kpm::Client, sessions: &mut Logger) -> io::Result<()> {
     let mut publisher = Publisher::new(sys)?;
     events.add(sys, Level::Info, "daemon_start", "智能充电温控已启动");
 
@@ -203,15 +211,24 @@ fn run_loop(sys: &RealSys, events: &mut EventLog, leases: &mut kpm::Client) -> i
         let observed = Observation::new(&output, &scene, charger, installer.status().state, &kpm_status);
         journal.log(sys, events, now, observed);
 
+        // The charge session log reads this tick; it never fails the loop.
+        let stock_level = sensors::stock_level(sys);
+        let applied_ma = actuator.applied_ma(charger.path);
+        sessions.tick(sys, events, &cfg, &charge_log::Sample {
+            now, ts: sys.now(), battery: &battery, charger, readings: &raw, estimates: &estimate, output: &output,
+            applied_ma, stock_ma, stock_level, envelope_ma, scene: &scene, kpm: &kpm_status,
+            mask: leases.lease_mask(now), qc3b_code: leases.qc3b_code(),
+        });
+
         let frame = Frame {
             v: 2, ts: sys.now() as u64,
             daemon: status::Daemon { state: "running", pid: Some(std::process::id()), version: VERSION, uptime_s: now as u64 },
             mode: cfg.mode, state: output.state, reason: &output.reason, charger,
             battery: &battery, sensors: status::sensor_status(&cfg, &scene, battery.soc, &raw, &estimate), scene: &scene,
             control: status::Control {
-                target_ma: output.target_ma, applied_ma: actuator.applied_ma(charger.path), max_ma: output.max_ma,
+                target_ma: output.target_ma, applied_ma, max_ma: output.max_ma,
                 min_ma: output.min_ma, limiter: output.limiter, headroom_c: output.headroom_c,
-                stock_level: sensors::stock_level(sys), stock_ma, envelope_ma, since_change_s: actuator.since_change(now),
+                stock_level, stock_ma, envelope_ma, since_change_s: actuator.since_change(now),
             },
             bypass: status::Bypass {
                 supported, enabled: cfg.bypass.enabled, active: actuator.bypass_active(),
@@ -222,7 +239,7 @@ fn run_loop(sys: &RealSys, events: &mut EventLog, leases: &mut kpm::Client) -> i
                 },
             },
             guard: status::Guard { tripped: output.guard.is_some(), sensor: output.guard },
-            overrides: installer.status(), kpm: kpm_status, events_seq: events.written(),
+            overrides: installer.status(), kpm: kpm_status, log: sessions.status(&cfg), events_seq: events.written(),
         };
         let result = publisher.publish(sys, &frame, now);
         record_error(sys, events, "status_error", "写入温控状态失败", result, &mut publish_error);

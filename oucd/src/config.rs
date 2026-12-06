@@ -37,6 +37,8 @@ const QC3B_IBUS: [i32; 2] = [1000, 2500];
 // v0.3 caps of pd_in, pd_chg, qc2_in, qc2_chg. v0.3 saved every boost field,
 // so a value at its cap there meant "as high as allowed".
 const V03_CAPS: [i32; 4] = [2000, 3600, 1600, 3600];
+// Charge session log size cap (MiB).
+const LOG_MB: [i32; 2] = [64, 4096];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,6 +166,16 @@ impl Boost {
     }
 }
 
+// Charge session log (charge_log.rs): every plug-in recorded, the files kept
+// under max_mb in total. A file without the key takes the defaults through
+// the overlay in load_origin.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    pub enabled: bool,
+    pub max_mb: i32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -176,6 +188,7 @@ pub struct Config {
     pub cooler: Cooler,
     pub bypass: Bypass,
     pub boost: Boost,
+    pub log: Log,
 }
 
 // Where a loaded config came from. Upgraded, Migrated and Lifted are not yet
@@ -223,6 +236,7 @@ impl Default for Config {
                 // own QC adapter maximum.
                 qc3b_vmax_mv: QC3B_VMAX[2], qc3b_ibus_ma: QC3B_IBUS[1],
             },
+            log: Log { enabled: true, max_mb: 2048 },
         }
     }
 }
@@ -357,6 +371,7 @@ impl Config {
         boost.qc3_in_ma = boost.qc3_in_ma.clamp(QC3_IN[0], QC3_IN[1]);
         boost.qc3b_vmax_mv = nearest_tier(boost.qc3b_vmax_mv);
         boost.qc3b_ibus_ma = boost.qc3b_ibus_ma.clamp(QC3B_IBUS[0], QC3B_IBUS[1]);
+        cfg.log.max_mb = cfg.log.max_mb.clamp(LOG_MB[0], LOG_MB[1]);
         Ok(cfg)
     }
 }
@@ -467,7 +482,8 @@ pub fn limits() -> Value {
         "boost": {
             "pd_in_ma": PD_IN, "pd_chg_ma": CHG_MA, "qc2_in_ma": QC2_IN, "qc2_chg_ma": CHG_MA,
             "qc3_in_ma": QC3_IN, "qc3b_vmax_mv": QC3B_VMAX, "qc3b_ibus_ma": QC3B_IBUS
-        }
+        },
+        "log": {"max_mb": LOG_MB}
     })
 }
 
@@ -643,6 +659,35 @@ mod tests {
         assert_eq!((origin, cfg.boost.qc3b), (Origin::Current, true));
         cfg.save(&sys).unwrap();
         assert!(Config::load(&sys).unwrap().boost.qc3b);
+    }
+
+    #[test]
+    fn log_settings_default_clamp_and_fill_in_for_older_files() {
+        let d = Config::default().log;
+        assert!(d.enabled);
+        assert_eq!(d.max_mb, 2048);
+        assert_eq!(limits()["log"], json!({"max_mb": [64, 4096]}));
+        for (raw, mb) in [("63", 64), ("64", 64), ("1024", 1024), ("4096", 4096), ("4097", 4096), ("-1", 64)] {
+            let cfg = Config::default().set(&[&format!("log.max_mb={raw}")]).unwrap();
+            assert_eq!(cfg.log.max_mb, mb, "{raw}");
+        }
+        assert!(!Config::default().set(&["log.enabled=0"]).unwrap().log.enabled);
+        for input in ["log.enabled=maybe", "log.max_mb=1.5", "log.bogus=1", "log=1"] {
+            assert!(Config::default().set(&[input]).is_err(), "{input}");
+        }
+        let sys = FakeSys::default();
+        // A v3 file from before the log: defaults, nothing to save.
+        sys.put(FILE, br#"{"v":3,"mode":"balanced","boost":{"qc3b":false}}"#);
+        let (cfg, origin) = Config::load_origin(&sys).unwrap();
+        assert_eq!((origin, cfg.log.enabled, cfg.log.max_mb), (Origin::Current, true, 2048));
+        sys.put(FILE, br#"{"v":3,"boost":{"qc3b":false},"log":{"enabled":false,"max_mb":99999}}"#);
+        let cfg = Config::load(&sys).unwrap();
+        assert_eq!((cfg.log.enabled, cfg.log.max_mb), (false, 4096));
+        cfg.save(&sys).unwrap();
+        let saved: Value = serde_json::from_slice(&sys.read_bytes(FILE).unwrap()).unwrap();
+        assert_eq!(saved["log"], json!({"enabled": false, "max_mb": 4096}));
+        sys.put(FILE, br#"{"v":3,"log":{"enabled":true,"keep":1}}"#);
+        assert!(Config::load(&sys).is_err());
     }
 
     #[test]

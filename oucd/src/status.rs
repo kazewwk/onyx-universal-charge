@@ -24,6 +24,8 @@ const EVENTS: &str = "/data/adb/ouc/events.log";
 const STALE_S: u64 = 15;
 // The event file is rewritten at most this often (and once at exit).
 const FLUSH_S: f64 = 10.0;
+// Events kept for take_recent between two daemon ticks.
+const RECENT_ROWS: usize = 100;
 
 #[derive(Serialize)]
 pub struct Daemon {
@@ -118,6 +120,17 @@ pub struct Qc3bStatus {
     pub exited: bool,
 }
 
+// The charge session log (charge_log.rs): sessions are closed ones on disk,
+// used_bytes counts every file in its directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Log {
+    pub enabled: bool,
+    pub active: bool,
+    pub used_bytes: u64,
+    pub count: u32,
+    pub low_space: bool,
+}
+
 fn process_stat(sys: &impl Sys, pid: u32) -> Option<String> {
     if pid <= 1 {
         return None;
@@ -147,6 +160,7 @@ pub struct Frame<'a> {
     pub guard: Guard,
     pub overrides: &'a install::Status,
     pub kpm: Kpm,
+    pub log: Log,
     pub events_seq: u64,
 }
 
@@ -170,6 +184,7 @@ fn empty_status(sys: &impl Sys) -> Value {
             reason: "温控守护进程未运行".into(), version: None, outdated: false,
             qc3b: Qc3bStatus { reason: "温控守护进程未运行".into(), ..Qc3bStatus::default() },
         },
+        log: crate::charge_log::idle_status(sys, &cfg),
         events_seq: 0,
     })
 }
@@ -283,7 +298,7 @@ pub enum Level {
     Error,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Event {
     ts: u64,
     level: Level,
@@ -304,16 +319,24 @@ pub struct EventLog {
     // seq as of the last write: what a reader of the file sees.
     written: u64,
     next_flush: f64,
+    // Events added since the last take_recent (the newest RECENT_ROWS), for
+    // the charge session log.
+    recent: Vec<Event>,
 }
 
 impl EventLog {
     pub fn load(sys: &impl Sys) -> Self {
         let seq = events(sys, EVENT_ROWS).len() as u64;
-        Self { pending: Vec::new(), seq, written: seq, next_flush: 0.0 }
+        Self { pending: Vec::new(), seq, written: seq, next_flush: 0.0, recent: Vec::new() }
     }
 
     pub fn add(&mut self, sys: &impl Sys, level: Level, code: &str, msg: impl Into<String>) {
-        self.pending.push(Event { ts: sys.now() as u64, level, code: code.into(), msg: msg.into() });
+        let event = Event { ts: sys.now() as u64, level, code: code.into(), msg: msg.into() };
+        if self.recent.len() == RECENT_ROWS {
+            self.recent.remove(0);
+        }
+        self.recent.push(event.clone());
+        self.pending.push(event);
         self.seq = self.seq.saturating_add(1);
         if self.pending.len() > EVENT_ROWS {
             self.pending.remove(0);
@@ -351,6 +374,10 @@ impl EventLog {
     pub fn written(&self) -> u64 {
         self.written
     }
+
+    pub fn take_recent(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.recent)
+    }
 }
 
 #[cfg(test)]
@@ -371,7 +398,7 @@ mod tests {
         let sys = FakeSys::default();
         let s = latest(&sys).1;
         keys(&s, &["v", "ts", "daemon", "mode", "state", "reason", "charger", "battery",
-            "sensors", "scene", "control", "bypass", "guard", "overrides", "kpm", "events_seq"]);
+            "sensors", "scene", "control", "bypass", "guard", "overrides", "kpm", "log", "events_seq"]);
         keys(&s["daemon"], &["state", "pid", "version", "uptime_s"]);
         keys(&s["charger"], &["online", "proto", "label", "path", "vbus_mv", "ibus_ma", "power_mw"]);
         keys(&s["battery"], &["soc", "temp_c", "vbat_mv", "ibat_ma", "power_mw", "status"]);
@@ -396,6 +423,9 @@ mod tests {
         assert_eq!(s["kpm"]["qc3b"], json!({
             "lease": false, "active": false, "delta_mv": null, "vbus_mv": null, "ibus_ma": null,
             "reason": "温控守护进程未运行", "exited": false
+        }));
+        assert_eq!(s["log"], json!({
+            "enabled": true, "active": false, "used_bytes": 0, "count": 0, "low_space": false
         }));
     }
 

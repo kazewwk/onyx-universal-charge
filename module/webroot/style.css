@@ -293,6 +293,36 @@ input[type="text"]:focus, select:focus { outline: 2px solid var(--accent-soft); 
 .ev-guard svg, .ev-error svg { color: var(--critical); }
 .empty { color: var(--ink-3); font-size: 13px; padding: 12px 0; text-align: center; }
 
+/* Charge sessions */
+.store { padding: 10px 0 12px; }
+.store-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; margin-bottom: 6px; }
+.store-head span:first-child { font-weight: 620; font-size: 14px; }
+.store-track { height: 8px; border-radius: 999px; background: var(--raised); overflow: hidden; }
+.store-fill { height: 100%; width: 0; border-radius: 999px; background: var(--accent); transition: width 0.4s ease; }
+.store-fill.warn { background: var(--warning); }
+.store-note { font-size: 12px; color: var(--ink-2); margin-top: 6px; min-height: 1em; }
+.store-note.serious { color: var(--serious-ink); }
+.sessions { list-style: none; margin: 4px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.sessions > li { border-bottom: 1px solid var(--line); }
+.sessions > li.empty { display: block; border-bottom: 0; }
+.sessions details > summary { list-style: none; cursor: pointer; padding: 11px 0; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; }
+.sessions details > summary::-webkit-details-marker { display: none; }
+.sess-title { font-weight: 590; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-when { color: var(--ink-3); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sess-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.sess-meta b { color: var(--ink); font-weight: 600; }
+.sess-tags { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; }
+.sess-tags:empty { display: none; }
+.sess-tags .chip { font-size: 11.5px; padding: 2px 8px; }
+.sess-body { padding: 0 0 12px; }
+.sess-body .kv { padding: 7px 0; font-size: 13px; }
+.sess-body .kv b { font-weight: 560; }
+.sess-events { margin: 6px 0 0; padding: 8px 10px; border-radius: 10px; background: var(--raised); font-size: 12px; color: var(--ink-2); list-style: none; max-height: 180px; overflow: auto; }
+.sess-events li { padding: 2px 0; }
+.sess-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.sess-actions #sess-more { margin-right: auto; }
+#sess-live svg { width: 10px; height: 10px; }
+
 /* Toast & banner */
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(20px); opacity: 0;

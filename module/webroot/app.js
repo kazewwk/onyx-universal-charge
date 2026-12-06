@@ -46,6 +46,10 @@ const app = {
   win: 300,
   prof: "screen_on",
   evFilter: "all",
+  sess: null,
+  sessN: 20,
+  sessAt: 0,
+  sessKey: "",
   charts: {},
   busy: false,
 };
@@ -731,6 +735,204 @@ function paintEvents() {
   }
 }
 
+/* ---------- charge sessions ---------- */
+
+// `oucd ctl sessions [N]` lists the recorded charge sessions; the card stays
+// hidden against an oucd without the command.
+const SESS_TIERS = [256, 512, 1024, 2048];
+const MIB = 1024 * 1024;
+const PROTO_NAME = { mipps: "小米 MiPPS", pps: "PD PPS", pd: "PD 固定档", qc3b: "QC3 B 类", qc35: "QC3.5", qc3a: "QC3 A 类", qc2: "QC2", dcp: "DCP", sdp: "电脑 USB (SDP)", cdp: "CDP", unknown: "未知" };
+// KPM safe exit triggers, as printed in "ouc: QC3 B safe exit (<trigger>, ...".
+const EXIT_NAME = { soc: "电量到 85 %", vbat: "电池电压接近满充", vbus: "电压超限", ibat: "电池电流超限", ibus: "输入电流超限", power: "功率超限", "lease end": "升压结束" };
+
+function bytes(n) {
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < MIB) return Math.max(1, Math.round(n / 1024)) + " KB";
+  if (n < 1024 * MIB) return (n / MIB).toFixed(n < 10 * MIB ? 1 : 0) + " MB";
+  return (n / 1024 / MIB).toFixed(2) + " GB";
+}
+function capText(mb) { return mb >= 1024 ? +(mb / 1024).toFixed(1) + " GB" : mb + " MB"; }
+function span(s) {
+  if (!Number.isFinite(s) || s < 0) return "—";
+  const m = Math.round(s / 60);
+  if (m < 1) return Math.round(s) + " 秒";
+  return m < 60 ? m + " 分" : Math.floor(m / 60) + " 时 " + String(m % 60).padStart(2, "0") + " 分";
+}
+function when(ts) {
+  if (!Number.isFinite(ts)) return "—";
+  const d = new Date(ts * 1000), now = new Date();
+  const hm = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  if (diff === 0) return "今天 " + hm;
+  if (diff === 1) return "昨天 " + hm;
+  const md = d.getMonth() + 1 + "-" + String(d.getDate()).padStart(2, "0");
+  return (d.getFullYear() === now.getFullYear() ? md : d.getFullYear() + "-" + md) + " " + hm;
+}
+// A line of label + bold value pieces, text only (labels come from the charger).
+function meta(parts) {
+  const m = el("div", "sess-meta");
+  for (const [k, v] of parts) {
+    if (v === null || v === undefined || v === "") continue;
+    const s = el("span", "", k ? k + " " : "");
+    s.appendChild(el("b", "", v));
+    m.appendChild(s);
+  }
+  return m;
+}
+
+async function loadSessions() {
+  if (app.sessLoading) return;
+  app.sessLoading = true;
+  try {
+    app.sess = await ctl("sessions", String(app.sessN));
+    app.sessAt = Date.now();
+    $("sess-card").hidden = false;
+    paintSessions();
+  } catch (e) {
+    if (!app.sess) $("sess-card").hidden = true;
+  } finally {
+    app.sessLoading = false;
+  }
+}
+
+function paintSessions() {
+  const r = app.sess;
+  if (!r) return;
+  const tog = $("sess-toggle");
+  if (document.activeElement !== tog) tog.checked = !!r.enabled;
+  tog.disabled = app.busy;
+  const a = r.active;
+  $("sess-live").hidden = !a;
+  setText("sess-desc", !r.enabled ? "已关闭，已有的记录保留"
+    : r.low_space ? "手机剩余空间不足，暂停记录"
+    : a ? "正在记录 " + (a.label || "充电器") + " · " + span(Date.now() / 1000 - a.start_ts) + " · " + (a.rows || 0) + " 行"
+    : "插上充电器时自动开始");
+
+  const cap = (r.max_mb || 2048) * MIB;
+  const used = r.used_bytes || 0;
+  const pct = Math.max(0, Math.min(100, (used / cap) * 100));
+  setText("sess-used", "已用 " + bytes(used));
+  setText("sess-cap", "上限 " + capText(r.max_mb || 2048) + " · " + (r.count || 0) + " 次充电");
+  const fill = $("sess-fill");
+  fill.style.width = (used > 0 ? Math.max(pct, 1.5) : 0) + "%";
+  fill.classList.toggle("warn", pct >= 90);
+  $("sess-bar").setAttribute("aria-label", "记录占用 " + bytes(used) + "，上限 " + capText(r.max_mb || 2048));
+  const note = [];
+  if (r.low_space) note.push("剩余空间不到 1 GB，已暂停记录");
+  else if (Number.isFinite(r.free_bytes)) note.push("手机剩余 " + bytes(r.free_bytes));
+  if (r.kmsg === false) note.push("读不到内核日志，只记录数据");
+  const noteEl = $("sess-note");
+  noteEl.textContent = note.join(" · ");
+  noteEl.classList.toggle("serious", !!r.low_space);
+
+  const tiers = SESS_TIERS.includes(r.max_mb) || !Number.isFinite(r.max_mb) ? SESS_TIERS : SESS_TIERS.concat([r.max_mb]).sort((x, y) => x - y);
+  const seg = $("sess-max-seg");
+  seg.textContent = "";
+  for (const mb of tiers) {
+    const b = el("button", mb === r.max_mb ? "on" : "", capText(mb));
+    b.type = "button";
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(mb === r.max_mb));
+    b.disabled = app.busy;
+    b.addEventListener("click", () => { if (mb !== r.max_mb) setLog("log.max_mb", mb, "记录空间上限：" + capText(mb)); });
+    seg.appendChild(b);
+  }
+  setText("sess-max-out", capText(r.max_mb || 2048));
+
+  const host = $("sessions");
+  const open = new Set([...host.querySelectorAll("details[open]")].map((d) => d.dataset.id));
+  host.textContent = "";
+  const list = r.sessions || [];
+  if (!list.length) host.appendChild(el("li", "empty", r.enabled ? "还没有记录，下次插上充电器就会开始" : "没有记录"));
+  for (const x of list) host.appendChild(sessionItem(x, open.has(x.id)));
+  $("sess-more").hidden = !(list.length >= app.sessN && (r.count || 0) > list.length && app.sessN < 200);
+  $("btn-sess-clear").disabled = !(r.count > 0);
+}
+
+function sessionItem(x, open) {
+  const li = el("li");
+  const d = el("details");
+  d.dataset.id = x.id || "";
+  d.open = open;
+  const sum = el("summary");
+  const protos = (Array.isArray(x.protos) ? x.protos : []).filter((p) => p && p !== "none").map((p) => PROTO_NAME[p] || p);
+  sum.appendChild(el("div", "sess-title", x.label || protos.join(" / ") || "未知充电器"));
+  sum.appendChild(el("div", "sess-when", when(x.start_ts)));
+  const soc = Number.isFinite(x.soc_start) && Number.isFinite(x.soc_end) ? x.soc_start + " → " + x.soc_end + " %" : null;
+  const wh = Number.isFinite(x.mwh_in) && x.mwh_in > 0 ? (x.mwh_in / 1000).toFixed(1) + " Wh" : null;
+  sum.appendChild(meta([
+    ["电量", soc], ["", span(x.duration_s)], ["充入", wh],
+    ["平均", Number.isFinite(x.avg_mw) && x.avg_mw > 0 ? (x.avg_mw / 1000).toFixed(1) + " W" : null],
+    ["电池最高", Number.isFinite(x.max_batt_c) ? x.max_batt_c.toFixed(1) + " ℃" : null],
+  ]));
+  const tags = el("div", "sess-tags");
+  const q = x.qc3b;
+  if (q && q.raised) tags.appendChild(el("span", "chip accent", "QC3 B 升压"));
+  if (q && q.exited) tags.appendChild(el("span", "chip", "安全退出" + (q.trigger ? "：" + (EXIT_NAME[q.trigger] || q.trigger) : "")));
+  if (Number.isFinite(x.boost_s) && x.boost_s > 0 && !(q && q.raised)) tags.appendChild(el("span", "chip accent", "已提升 " + span(x.boost_s)));
+  if (x.incomplete) tags.appendChild(el("span", "chip warning", "未正常结束"));
+  if (x.low_space) tags.appendChild(el("span", "chip serious", "空间不足中止"));
+  if (x.kmsg_dropped) tags.appendChild(el("span", "chip", "内核日志已截断"));
+  sum.appendChild(tags);
+  d.appendChild(sum);
+
+  // Details are built on first open; most sessions are never expanded.
+  const body = el("div", "sess-body");
+  const fill = () => {
+    if (body.childElementCount) return;
+    const kv = (k, v) => { if (v === null || v === undefined || v === "") return; const r = el("div", "kv"); r.appendChild(el("span", "", k)); r.appendChild(el("b", "num", v)); body.appendChild(r); };
+    const c = (v) => (Number.isFinite(v) ? v.toFixed(1) + " ℃" : "—");
+    kv("时间", when(x.start_ts) + (Number.isFinite(x.end_ts) ? " – " + new Date(x.end_ts * 1000).toTimeString().slice(0, 5) : ""));
+    kv("协议", protos.join(" / ") + (Array.isArray(x.real_types) && x.real_types.length ? " · " + x.real_types.join(" / ") : ""));
+    kv("充入", (Number.isFinite(x.mah_in) ? Math.round(x.mah_in) + " mAh" : "—") + (wh ? " · " + wh : ""));
+    kv("峰值功率", Number.isFinite(x.max_mw) ? (x.max_mw / 1000).toFixed(1) + " W" : null);
+    kv("最高温度", "电池 " + c(x.max_batt_c) + " · 芯片 " + c(x.max_chg_c));
+    kv("", "接口 " + c(x.max_conn_c) + " · 机身 " + c(x.max_skin_c));
+    if (Number.isFinite(x.boost_s) && x.boost_s > 0) kv("OUC 提升", span(x.boost_s));
+    const st = x.state_s && typeof x.state_s === "object" ? Object.entries(x.state_s).filter(([, s]) => s > 0).sort((p, n) => n[1] - p[1]) : [];
+    if (st.length) kv("状态", st.slice(0, 4).map(([k, s]) => ((STATE[k] && STATE[k].text) || k) + " " + span(s)).join(" · "));
+    const size = Number.isFinite(x.bytes) ? bytes(x.bytes) : null;
+    kv("记录", [size, Number.isFinite(x.rows) ? x.rows + " 行" : null].filter(Boolean).join(" · ") || null);
+    kv("编号", x.id);
+    const ev = Array.isArray(x.events) ? x.events : [];
+    if (ev.length) {
+      const ul = el("ul", "sess-events");
+      for (const e of ev) {
+        const msg = typeof e === "string" ? e : e && e.msg;
+        if (!msg) continue;
+        const t = e && Number.isFinite(e.ts) ? new Date(e.ts * 1000).toTimeString().slice(0, 8) + "  " : "";
+        ul.appendChild(el("li", "", t + msg));
+      }
+      if (ul.childElementCount) body.appendChild(ul);
+    }
+  };
+  if (open) fill();
+  d.addEventListener("toggle", () => { if (d.open) fill(); });
+  d.appendChild(body);
+  li.appendChild(d);
+  return li;
+}
+
+async function setLog(key, value, label) {
+  if (app.busy) return;
+  app.busy = true;
+  paintSessions();
+  try {
+    const r = await ctl("config", "set", key + "=" + (typeof value === "boolean" ? (value ? "1" : "0") : String(value)));
+    if (r.config) {
+      app.cfg = r.config;
+      if (app.draft && app.draft.log) setPath(app.draft, key, getPath(r.config, key)); // not an unsaved policy change
+    }
+    toast(label);
+  } catch (e) {
+    toast("失败：" + e.message);
+  } finally {
+    app.busy = false;
+    await loadSessions();
+  }
+}
+
 // KPM version is major*10000 + minor*100 + patch (200 = 0.2.0), or a string.
 function kpmVersion(v) {
   if (typeof v === "string" && v) return "v" + v.replace(/^v/, "");
@@ -800,6 +1002,12 @@ async function poll() {
   if (app.tab === "log") paintDiag(s);
   paintBoost(s);
   if (s.events_seq !== app.eventsSeq) { app.eventsSeq = s.events_seq; if (app.tab === "log") loadEvents(); }
+  if (app.tab === "log") {
+    // A new or finished session refreshes the list at once; an open one every 10 s.
+    const lg = s.log || {};
+    const key = [lg.enabled, lg.active, lg.count, lg.low_space].join("|");
+    if (key !== app.sessKey || (lg.active && Date.now() - app.sessAt > 10000)) { app.sessKey = key; loadSessions(); }
+  }
 }
 
 // One status call at a time: the next one is scheduled when the last returns,
@@ -827,7 +1035,7 @@ function showTab(name) {
     paintCharts();
     ctl("envelope").then((e) => { app.envelope = e; paintEnvelope(); }).catch(() => {});
   }
-  if (name === "log") { loadEvents(); if (app.status) paintDiag(app.status); }
+  if (name === "log") { loadEvents(); loadSessions(); if (app.status) paintDiag(app.status); }
   if (name === "policy") loadConfig().catch((e) => toast("读取配置失败：" + e.message));
   window.scrollTo({ top: 0 });
 }
@@ -874,6 +1082,13 @@ function bind() {
     app.evFilter = b.dataset.f;
     for (const x of $("ev-filters").children) x.classList.toggle("accent", x === b);
     paintEvents();
+  });
+  $("sess-toggle").addEventListener("change", (e) => setLog("log.enabled", e.target.checked, e.target.checked ? "已开启充电记录" : "已关闭充电记录，已有记录保留"));
+  $("sess-more").addEventListener("click", () => { app.sessN = Math.min(200, app.sessN + 20); loadSessions(); });
+  armed($("btn-sess-clear"), "再点一次清空", async () => {
+    try { const r = await ctl("sessions", "clear"); toast("已删除 " + (r.deleted || 0) + " 份记录"); } catch (e) { toast("清空失败：" + e.message); }
+    app.sessN = 20;
+    await loadSessions();
   });
   $("btn-diag").addEventListener("click", async () => {
     try { const r = await ctl("diag"); toast("已保存到 " + r.path); } catch (e) { toast("导出失败：" + e.message); }

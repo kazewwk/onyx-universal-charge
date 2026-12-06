@@ -271,6 +271,29 @@
       </div>
       <ul class="events" id="events"></ul>
     </div>
+    <div class="card" id="sess-card" hidden>
+      <div class="card-head"><h2>充电记录</h2><span class="chip accent aside" id="sess-live" hidden><svg><use href="#i-dot"/></svg><span>正在记录</span></span></div>
+      <p class="sub">每次插上充电器自动记录一份：每秒一行的电流、电压、温度和协议，以及内核充电日志。拔掉后压缩保存在手机上，以后可用来分析各个充电器、调整策略。</p>
+      <div class="row" style="padding:6px 0">
+        <div class="grow"><div class="title">记录每次充电</div><div class="desc" id="sess-desc" aria-live="polite">—</div></div>
+        <label class="switch"><input type="checkbox" id="sess-toggle" aria-label="记录每次充电" aria-describedby="sess-desc"><span></span></label>
+      </div>
+      <div class="store">
+        <div class="store-head num"><span id="sess-used">—</span><span class="muted" id="sess-cap">—</span></div>
+        <div class="store-track" role="img" id="sess-bar" aria-label="记录占用空间"><div class="store-fill" id="sess-fill"></div></div>
+        <div class="store-note" id="sess-note"></div>
+      </div>
+      <div class="field">
+        <div class="field-head"><label>空间上限</label><output class="num" id="sess-max-out">—</output></div>
+        <div class="seg" id="sess-max-seg" role="radiogroup" aria-label="充电记录空间上限"></div>
+        <div class="hint">超过上限时自动删掉最早的记录；手机剩余空间不到 1 GB 时暂停记录，空出 1.5 GB 后恢复。卸载模块会一并删除。</div>
+      </div>
+      <ul class="sessions" id="sessions"></ul>
+      <div class="sess-actions">
+        <button class="btn small ghost" id="sess-more" hidden>显示更多</button>
+        <button class="btn small danger" id="btn-sess-clear">清空记录</button>
+      </div>
+    </div>
     <div class="card">
       <h2>诊断</h2>
       <div style="margin-top:6px" id="diag"></div>

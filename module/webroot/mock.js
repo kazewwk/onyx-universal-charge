@@ -11,6 +11,7 @@
     soc_taper: { start: [70, 100], delta_c: [0, 5] },
     bypass: { soc_min: [10, 80] },
     boost: { pd_in_ma: [500, 3000], pd_chg_ma: [500, 4000], qc2_in_ma: [500, 2000], qc2_chg_ma: [500, 4000], qc3_in_ma: [500, 2000], qc3b_vmax_mv: [8500, 9000, 9500], qc3b_ibus_ma: [1000, 2500] },
+    log: { max_mb: [64, 4096] },
   };
   const DEFAULTS = {
     v: 3,
@@ -27,6 +28,7 @@
     cooler: "auto",
     bypass: { enabled: false, only_game: true, soc_min: 20 },
     boost: { enabled: true, pd: true, qc2: true, qc3: true, pd_in_ma: 3000, pd_chg_ma: 4000, qc2_in_ma: 1800, qc2_chg_ma: 4000, qc3_in_ma: 2000, qc3b: false, qc3b_vmax_mv: 9500, qc3b_ibus_ma: 2500 },
+    log: { enabled: true, max_mb: 2048 },
   };
   const config = JSON.parse(JSON.stringify(DEFAULTS));
   const QC3B = /[?&]qc3b(&|$)/.test(location.search);
@@ -35,6 +37,33 @@
   const KPMNULL = /[?&]kpmnull(&|$)/.test(location.search);
   const KPMOLD = /[?&]kpmold(&|$)/.test(location.search);
   const LABEL = { batt: "电池", conn: "USB 接口", chg: "充电芯片", skin: "机身" };
+
+  // Recorded charge sessions (`ctl sessions`), newest first. ?nosess: an oucd
+  // without the command (the card stays hidden).
+  const NOSESS = /[?&]nosess(&|$)/.test(location.search);
+  const now0 = Math.floor(Date.now() / 1000);
+  const sess = (o) => Object.assign({ real_types: [], events: [], incomplete: false, kmsg_dropped: false, low_space: false, qc3b: null, boost_s: 0 }, o, {
+    end_ts: o.start_ts + o.duration_s, bytes: Math.round(o.duration_s * 92 + 4000), rows: o.duration_s,
+    files: [o.id + ".csv.gz", o.id + ".kmsg.txt.gz"],
+  });
+  const SESSIONS = [
+    sess({ id: "20261206-081502_qc3b", start_ts: now0 - 3 * 3600, duration_s: 3720, label: "QC3 B 类", protos: ["qc3b"], real_types: ["HVDCP3_B"],
+      soc_start: 31, soc_end: 92, mah_in: 4310, mwh_in: 17240, avg_mw: 16680, max_mw: 21900, max_batt_c: 39.8, max_chg_c: 44.1, max_conn_c: 38.2, max_skin_c: 37.5,
+      state_s: { full: 2110, regulating: 1240, holding: 370 }, boost_s: 3180, qc3b: { raised: true, exited: true, trigger: "soc" },
+      events: [{ ts: now0 - 3 * 3600 + 25, msg: "QC3 B 类：电荷泵升压辅助" }, { ts: now0 - 3 * 3600 + 2900, msg: "QC3 B 已退出电荷泵，按 QC3 普通充电提升：输入 2000 mA" }] }),
+    sess({ id: "20261205-231040_mipps", start_ts: now0 - 13 * 3600, duration_s: 2050, label: "小米 MiPPS", protos: ["mipps"], real_types: ["USB_PD"],
+      soc_start: 12, soc_end: 100, mah_in: 6650, mwh_in: 27400, avg_mw: 48100, max_mw: 96500, max_batt_c: 42.6, max_chg_c: 49.3, max_conn_c: 41.0, max_skin_c: 40.2,
+      state_s: { full: 1290, regulating: 760 } }),
+    sess({ id: "20261205-142218_pd", start_ts: now0 - 22 * 3600, duration_s: 2840, label: "PD 固定档", protos: ["pd"], real_types: ["USB_PD"],
+      soc_start: 40, soc_end: 83, mah_in: 3240, mwh_in: 13100, avg_mw: 16600, max_mw: 24300, max_batt_c: 36.9, max_chg_c: 41.7, max_conn_c: 37.4, max_skin_c: 35.8,
+      state_s: { full: 2840 }, boost_s: 2790 }),
+    sess({ id: "20261204-195533_sdp", start_ts: now0 - 2 * 86400 - 3600, duration_s: 5400, label: "标准 USB (SDP)", protos: ["unknown", "sdp"], real_types: ["USB"],
+      soc_start: 55, soc_end: 61, mah_in: 470, mwh_in: 1850, avg_mw: 1230, max_mw: 2400, max_batt_c: 31.2, max_chg_c: 33.0, max_conn_c: 30.9, max_skin_c: 31.5,
+      state_s: { full: 5400 } }),
+    sess({ id: "20261203-073010_qc2", start_ts: now0 - 3 * 86400 - 6 * 3600, duration_s: 1630, label: "QC2", protos: ["qc2"], real_types: ["HVDCP"],
+      soc_start: 22, soc_end: 47, mah_in: 1880, mwh_in: 7300, avg_mw: 16100, max_mw: 17900, max_batt_c: 35.4, max_chg_c: 40.2, max_conn_c: 36.6, max_skin_c: 34.9,
+      state_s: { full: 1630 }, boost_s: 1600, incomplete: true }),
+  ];
 
   // Illustrative stock curve (skin temp -> max battery current), demo only.
   const STOCK = [[30, 15600], [31.8, 10600], [34, 7000], [36, 5000], [37.5, 2500], [38.5, 2000], [41.5, 1500], [43, 1000], [45, 500]];
@@ -188,6 +217,7 @@
       bypass: { supported: true, enabled: config.bypass.enabled, active: s.bypass, reason: config.bypass.only_game ? `仅游戏场景、电量 ≥ ${config.bypass.soc_min}% 时启用` : `电量 ≥ ${config.bypass.soc_min}% 时启用` },
       guard: { tripped: s.state === "guard", sensor: s.state === "guard" ? s.limiter : null },
       overrides: { state: "verified", files: 6, key: 0, checked_ts: s.t - 40 },
+      log: { enabled: config.log.enabled, active: config.log.enabled, used_bytes: SESSIONS.reduce((a, x) => a + x.bytes, 0), count: SESSIONS.length, low_space: false },
       kpm: { enabled: config.boost.enabled, loaded: true, sig_ok: true, hooked: KPMNULL ? null : true, version: 204, outdated: KPMOLD, lease: false, values: null, reason: QC3B ? "QC3 B 类：电荷泵升压辅助" : "小米 MiPPS：原厂电荷泵策略，OUC 不提升",
         qc3b: QC3B && config.boost.qc3b ? { lease: true, active: true, delta_mv: KPMNULL ? null : 600, vbus_mv: KPMNULL ? null : 9080, ibus_ma: KPMNULL ? null : 2280, reason: "充电器电流已到上限" } : { lease: false, active: false, delta_mv: 0, vbus_mv: 0, ibus_ma: 0, reason: QC3B ? "QC3 B 类升压已关闭" : "非 QC3 B 类充电器" } },
       events_seq: s.seq,
@@ -246,6 +276,17 @@
       case "envelope": return ok({ sensor: "机身温度（VIRTUAL-SENSOR0）", scene_file: "thermal-normal.conf", stock: STOCK, ouc: ENVELOPE, demo: true });
       case "restore": config.mode = "stock"; event("warn", "restore", "已恢复原厂：撤销覆盖配置，停止调节"); return ok({ msg: "已恢复原厂" });
       case "diag": return ok({ path: "/sdcard/Download/ouc-diag-demo.txt" });
+      case "sessions": {
+        if (NOSESS) break;
+        if (args[1] === "clear") { const n = SESSIONS.length; SESSIONS.length = 0; return ok({ deleted: n }); }
+        const n = Math.min(200, Number(args[1]) || 20);
+        return ok({
+          enabled: config.log.enabled, max_mb: config.log.max_mb, used_bytes: SESSIONS.reduce((a, x) => a + x.bytes, 0) + 61000, free_bytes: 86.4 * 1024 ** 3,
+          count: SESSIONS.length, low_space: false, kmsg: true,
+          active: config.log.enabled ? { id: "20261206-112930_mipps", start_ts: s.t - 1800, rows: 1800, label: "小米 MiPPS" } : null,
+          sessions: SESSIONS.slice(0, n),
+        });
+      }
     }
     return JSON.stringify({ ok: false, error: "演示模式不支持：" + args.join(" ") });
   }

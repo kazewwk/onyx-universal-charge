@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,11 @@ const LEASE_MIN_MA: u32 = 500;
 // sends. TTL (8000 ms) and the power cap (22000 mW) are fixed.
 const QC3B_VMAX_MV: [u32; 3] = [8500, 9000, 9500];
 const QC3B_IBUS_MA: [u32; 2] = [1000, 2500];
+// Read only, by the charge session log.
+const KMSG: &str = "/dev/kmsg";
+// A /dev/kmsg read returns one record and fails with EINVAL if the buffer
+// cannot hold it; records are far shorter than this.
+const KMSG_RECORD_MAX: usize = 8192;
 
 pub enum Attributes<'a> {
     Private,
@@ -60,9 +65,17 @@ pub enum Mutation<'a> {
         durable: bool,
         attributes: Attributes<'a>,
     },
+    // Appends to a private file, created 0600 if missing.
+    Append(&'a [u8]),
     Directory,
     Touch,
     Remove,
+}
+
+// The kernel log as the charge session log reads it.
+pub trait Kmsg {
+    // The next record: kernel timestamp (s) and message; None once drained.
+    fn record(&mut self) -> io::Result<Option<(f64, String)>>;
 }
 
 pub trait Sys {
@@ -77,6 +90,34 @@ pub trait Sys {
 
     fn read(&self, path: &str) -> Option<String> {
         String::from_utf8(self.read_bytes(path).ok()?).ok()
+    }
+
+    // Size of a regular file.
+    fn size(&self, path: &str) -> Option<u64> {
+        self.read_bytes(path).ok().map(|bytes| bytes.len() as u64)
+    }
+
+    // Up to `len` bytes from `offset`; empty at the end of the file.
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.read_bytes(path)?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
+        Ok(bytes[start..bytes.len().min(start.saturating_add(len))].to_vec())
+    }
+
+    // Bytes an unprivileged writer may still use on the filesystem holding
+    // `path`; None if unknown.
+    fn free_bytes(&self, _path: &str) -> Option<u64> {
+        None
+    }
+
+    // Seconds east of UTC at `ts` in the phone's time zone.
+    fn local_offset(&self, _ts: f64) -> i64 {
+        0
+    }
+
+    // The kernel log, positioned after its newest record.
+    fn kmsg(&self) -> io::Result<Box<dyn Kmsg>> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -205,7 +246,7 @@ fn check_mutation(path: &str, op: &Mutation<'_>) -> io::Result<()> {
     });
     let allowed = match op {
         Mutation::Directory => private || matches!(path, DATA | RUNTIME),
-        Mutation::Touch => private,
+        Mutation::Touch | Mutation::Append(_) => private,
         Mutation::Atomic { .. } | Mutation::Remove => private || thermal || diag,
         Mutation::Vote(_) => false,
     };
@@ -361,6 +402,47 @@ impl Sys for RealSys {
         run_within(program, args, command_limit(program, args))
     }
 
+    fn size(&self, path: &str) -> Option<u64> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| meta.len())
+    }
+
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::with_capacity(len.min(1 << 20));
+        file.take(len as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn free_bytes(&self, path: &str) -> Option<u64> {
+        let path = std::ffi::CString::new(path).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // statvfs fills the struct when it returns 0.
+        if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let stat = unsafe { stat.assume_init() };
+        Some(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+    }
+
+    fn local_offset(&self, ts: f64) -> i64 {
+        let time = ts as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // localtime_r fills `tm` when it returns non-null.
+        if unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
+            return 0;
+        }
+        i64::from(unsafe { tm.assume_init() }.tm_gmtoff)
+    }
+
+    fn kmsg(&self) -> io::Result<Box<dyn Kmsg>> {
+        let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(KMSG)?;
+        // On /dev/kmsg SEEK_END moves past the newest record: only new lines.
+        file.seek(SeekFrom::End(0))?;
+        Ok(Box::new(DevKmsg { file, buf: vec![0; KMSG_RECORD_MAX] }))
+    }
+
     // All device mutations, including temporary files, locks and metadata, enter here.
     fn mutate(&self, path: &str, op: Mutation<'_>) -> io::Result<()> {
         check_mutation(path, &op)?;
@@ -384,6 +466,10 @@ impl Sys for RealSys {
                         .custom_flags(libc::O_NOFOLLOW).open(checked)?;
                 }
                 Ok(())
+            }
+            Mutation::Append(bytes) => {
+                OpenOptions::new().create(true).append(true).mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW).open(checked)?.write_all(bytes)
             }
             Mutation::Remove => {
                 fs::remove_file(&checked)?;
@@ -488,6 +574,39 @@ fn copy_selinux_context(file: &File, source: &str) -> io::Result<()> {
     if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+// /dev/kmsg opened non-blocking: each read returns one record.
+struct DevKmsg {
+    file: File,
+    buf: Vec<u8>,
+}
+
+impl Kmsg for DevKmsg {
+    fn record(&mut self) -> io::Result<Option<(f64, String)>> {
+        loop {
+            match self.file.read(&mut self.buf) {
+                Ok(0) => return Ok(None),
+                Ok(n) => return Ok(Some(kmsg_record(&self.buf[..n]))),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                // EPIPE: records were overwritten before this read; the next
+                // read continues with the oldest one still there.
+                Err(err) if err.raw_os_error() == Some(libc::EPIPE) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+// "<prio>,<seq>,<usec>,<flags>[,...];<message>\n" then optional " KEY=value"
+// continuation lines.
+pub fn kmsg_record(raw: &[u8]) -> (f64, String) {
+    let text = String::from_utf8_lossy(raw);
+    let (header, message) = text.split_once(';').unwrap_or(("", &*text));
+    let message = message.split('\n').next().unwrap_or_default();
+    let ts = header.split(',').nth(2).and_then(|usec| usec.parse::<u64>().ok()).map_or(0.0, |usec| usec as f64 / 1e6);
+    (ts, message.to_owned())
+}
+
 #[cfg(test)]
 #[derive(Default)]
 pub struct FakeSys {
@@ -497,6 +616,12 @@ pub struct FakeSys {
     pub commands: std::cell::RefCell<Vec<String>>,
     // Scripted output by full command line; None makes the command fail.
     replies: std::cell::RefCell<std::collections::BTreeMap<String, Option<String>>>,
+    // free_bytes(); None: unknown.
+    pub free: std::cell::Cell<Option<u64>>,
+    // Records the next kmsg() reader returns; None: /dev/kmsg cannot be opened.
+    pub kernel_log: std::rc::Rc<std::cell::RefCell<Option<std::collections::VecDeque<(f64, String)>>>>,
+    // Appends fail as on a full disk.
+    pub fail_appends: std::cell::Cell<bool>,
 }
 
 #[cfg(test)]
@@ -507,6 +632,27 @@ impl FakeSys {
 
     pub fn reply(&self, command: &str, output: Option<&str>) {
         self.replies.borrow_mut().insert(command.to_owned(), output.map(str::to_owned));
+    }
+
+    // /dev/kmsg can be opened; records logged before an open are skipped.
+    pub fn kernel_log_on(&self) {
+        *self.kernel_log.borrow_mut() = Some(Default::default());
+    }
+
+    pub fn printk(&self, ts: f64, message: &str) {
+        if let Some(queue) = self.kernel_log.borrow_mut().as_mut() {
+            queue.push_back((ts, message.to_owned()));
+        }
+    }
+}
+
+#[cfg(test)]
+struct FakeKmsg(std::rc::Rc<std::cell::RefCell<Option<std::collections::VecDeque<(f64, String)>>>>);
+
+#[cfg(test)]
+impl Kmsg for FakeKmsg {
+    fn record(&mut self) -> io::Result<Option<(f64, String)>> {
+        Ok(self.0.borrow_mut().as_mut().and_then(std::collections::VecDeque::pop_front))
     }
 }
 
@@ -563,10 +709,30 @@ impl Sys for FakeSys {
         match op {
             Mutation::Vote(value) => self.votes.borrow_mut().push((path.to_owned(), value.to_owned())),
             Mutation::Atomic { bytes, .. } => self.put(path, bytes),
+            Mutation::Append(_) if self.fail_appends.get() => {
+                return Err(io::Error::other("No space left on device"));
+            }
+            Mutation::Append(bytes) => {
+                let mut old = self.read_bytes(path).unwrap_or_default();
+                old.extend_from_slice(bytes);
+                self.put(path, old);
+            }
             Mutation::Remove => { self.files.borrow_mut().remove(path); }
             Mutation::Directory | Mutation::Touch => {}
         }
         Ok(())
+    }
+
+    fn free_bytes(&self, _path: &str) -> Option<u64> {
+        self.free.get()
+    }
+
+    fn kmsg(&self) -> io::Result<Box<dyn Kmsg>> {
+        match self.kernel_log.borrow_mut().as_mut() {
+            Some(queue) => queue.clear(),
+            None => return Err(io::ErrorKind::NotFound.into()),
+        }
+        Ok(Box::new(FakeKmsg(self.kernel_log.clone())))
     }
 }
 
@@ -590,6 +756,15 @@ mod bounded_tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         assert!(run_within("/nonexistent/oucd-test", &[], COMMAND_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn kmsg_records_parse_timestamp_and_message() {
+        let (ts, text) = kmsg_record(b"4,1234,5012345678,-;ouc: QC3 B safe exit (vbat, #1): vbus=9100\n SUBSYSTEM=x\n");
+        assert_eq!((ts, text.as_str()), (5012.345678, "ouc: QC3 B safe exit (vbat, #1): vbus=9100"));
+        let (ts, text) = kmsg_record(b"6,7,99,c,more;stop charge\n");
+        assert_eq!((ts, text.as_str()), (0.000099, "stop charge"));
+        assert_eq!(kmsg_record(b"garbage"), (0.0, "garbage".to_owned()));
     }
 
     #[test]

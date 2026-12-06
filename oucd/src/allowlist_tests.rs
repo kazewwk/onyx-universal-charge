@@ -151,3 +151,21 @@ fn allowlist_checks_command_argv() {
     assert_eq!(sys.command(KSUD, &["kpm", "unload", "ouc"]).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert!(sys.commands.borrow().is_empty());
 }
+
+#[test]
+fn appends_stay_in_the_private_directories() {
+    let sys = FakeSys::default();
+    for path in [
+        "/data/adb/ouc/sessions/20261206-120000_pd.csv", "/data/adb/ouc/sessions/index.jsonl", "/dev/ouc/x",
+    ] {
+        assert!(sys.mutate(path, Mutation::Append(b"a\n")).is_ok(), "{path}");
+    }
+    assert_eq!(sys.read("/data/adb/ouc/sessions/index.jsonl").as_deref(), Some("a\n"));
+    for path in [
+        "/data/vendor/thermal/config/thermal-normal.conf", "/sdcard/Download/ouc-diag-1.txt",
+        "/sys/class/xm_power/charger/charge_interface/ichg_limit", "/data/adb/ouc/sessions/../../x",
+        "/data/adb/ouc", "/data/adb/ouc-other/x", "/dev/kmsg", "relative.csv",
+    ] {
+        assert!(sys.mutate(path, Mutation::Append(b"a\n")).is_err(), "{path}");
+    }
+}

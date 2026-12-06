@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use serde_json::{json, Value};
 
 use crate::actuator;
+use crate::charge_log;
 use crate::charger::ChargerReader;
 use crate::config::{self, Config, Mode};
 use crate::kpm;
@@ -82,6 +83,19 @@ fn dispatch(sys: &RealSys, args: &[&str]) -> io::Result<Response> {
             Ok(json!({"ok": true}).into())
         }
         ["diag"] => Ok(json!({"ok": true, "path": diag(sys)?}).into()),
+        // Charge session logs: newest summaries first (20, at most 200), or
+        // delete every closed session.
+        ["sessions", "clear"] => {
+            let _transaction = sys.operation_lock(true)?;
+            Ok(json!({"ok": true, "deleted": charge_log::clear(sys)?}).into())
+        }
+        ["sessions", tail @ ..] => {
+            let n = match tail {
+                [] => 20,
+                _ => row_count(tail, 200)?,
+            };
+            Ok(charge_log::report(sys, n).into())
+        }
         _ => Err(invalid("未知命令或参数无效")),
     }
 }

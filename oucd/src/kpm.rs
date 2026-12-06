@@ -537,6 +537,16 @@ impl Client {
         exited.then_some(self.info_at)
     }
 
+    // For the charge session log: the mask of the Buck lease in force, and
+    // the reason code of the latest qc3b-info poll (0 included).
+    pub fn lease_mask(&self, now: f64) -> Option<u32> {
+        self.active(now).map(|lease| lease.mask)
+    }
+
+    pub fn qc3b_code(&self) -> Option<u32> {
+        self.info.filter(|_| self.loaded == Some(true) && self.word.is_some()).map(Info::code)
+    }
+
     pub fn report(&self, plan: &Plan, enabled: bool, now: f64) -> Kpm {
         let lease = self.active(now);
         let loaded = self.loaded == Some(true);
